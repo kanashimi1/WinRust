@@ -5,22 +5,21 @@
 //! font; [`DoubleBufferedDc`] blits the finished frame in `Drop`, so a panic on the paint path
 //! never shows a half-painted window.
 
+use core::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::COLORREF;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
-    DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FillRect,
-    GetStockObject, HBITMAP, HDC, HFONT, NULL_BRUSH, PS_SOLID, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BitBlt, CreateFontW, CreatePen, CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE,
+    DeleteObject, DrawTextW, FillRect, GetStockObject, HDC, HFONT, NULL_BRUSH, PS_SOLID, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{FrameRect, HBRUSH, HGDIOBJ, HPEN};
-use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill,
-    GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetSmoothingMode,
-    GpBrush, GpGraphics, GpPath, GpSolidFill,
-};
+
+use crate::render::dib::{DibSurface, Rgba};
+
+use windows_sys::Win32::Foundation::RECT;
 
 use crate::dpi::DpiScale;
 use crate::widgets::RectP;
@@ -256,60 +255,55 @@ impl Default for DpiFontCache {
 
 /// Offscreen frame for one paint pass; `Drop` blits it over the window in one flicker-free step.
 pub struct DoubleBufferedDc {
-    memory: HDC,
-    bitmap: HBITMAP,
-    previous_bmp: HGDIOBJ,
+    surf: DibSurface,
     destination: HDC,
     rect: RectP,
     committed: bool,
 }
 
 impl DoubleBufferedDc {
-    /// Create a compatible frame for `rect` (device pixels). Fills it with `background`.
+    /// Create a frame for `rect` (device pixels). Fills it with `background`.
     pub fn new(destination: HDC, rect: RectP, background: COLORREF) -> DoubleBufferedDc {
-        unsafe {
-            let memory = CreateCompatibleDC(destination);
-            let bitmap = CreateCompatibleBitmap(
-                destination,
-                (rect.right - rect.left).max(1),
-                (rect.bottom - rect.top).max(1),
-            );
-            let previous_bmp = SelectObject(memory, bitmap);
-            let brush = CreateSolidBrush(background);
-            let win_rect = windows_sys::Win32::Foundation::RECT {
+        let mut surf = DibSurface::new();
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        let _ = surf.ensure_size(w, h);
+        if let Some(mut px) = surf.surface_mut() {
+            let full = windows_sys::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
-                right: rect.right - rect.left,
-                bottom: rect.bottom - rect.top,
+                right: w,
+                bottom: h,
             };
-            FillRect(memory, &win_rect, brush);
-            DeleteObject(brush);
-            SetBkMode(memory, TRANSPARENT as i32);
-            DoubleBufferedDc {
-                memory,
-                bitmap,
-                previous_bmp,
-                destination,
-                rect,
-                committed: false,
-            }
+            px.fill_rect(&full, Rgba::opaque(background));
+        }
+        unsafe {
+            SetBkMode(surf.hdc(), TRANSPARENT as i32);
+        }
+        DoubleBufferedDc {
+            surf,
+            destination,
+            rect,
+            committed: false,
         }
     }
     /// The offscreen `HDC` to draw on; origin is the top-left of `rect`.
     pub fn dc(&self) -> HDC {
-        self.memory
+        self.surf.hdc()
     }
     /// Blit the frame now (also happens automatically in `Drop`).
     pub fn commit(&mut self) {
         if !self.committed {
+            let w = (self.rect.right - self.rect.left).max(1);
+            let h = (self.rect.bottom - self.rect.top).max(1);
             unsafe {
                 BitBlt(
                     self.destination,
                     self.rect.left,
                     self.rect.top,
-                    self.rect.right - self.rect.left,
-                    self.rect.bottom - self.rect.top,
-                    self.memory,
+                    w,
+                    h,
+                    self.surf.hdc(),
                     0,
                     0,
                     SRCCOPY,
@@ -322,12 +316,7 @@ impl DoubleBufferedDc {
 
 impl Drop for DoubleBufferedDc {
     fn drop(&mut self) {
-        unsafe {
-            self.commit();
-            SelectObject(self.memory, self.previous_bmp);
-            DeleteObject(self.bitmap);
-            DeleteDC(self.memory);
-        }
+        self.commit();
     }
 }
 
@@ -425,53 +414,113 @@ pub fn invalidate(hwnd: HWND) {
     }
 }
 
-// ---------- GDI+ helpers: the screens draw shapes through this RAII wrapper only ----------
+// ---------- SDF shape helpers: the screens draw shapes through this RAII wrapper only ----------
 
-/// GDI+ graphics bound to one `HDC` for the duration of a paint pass.
+/// Software anti-aliased shapes bound to one `HDC` for the duration of a paint pass.
+///
+/// Replaces GDI+: every primitive blends (premultiplied) onto the *current* content of the
+/// target DC through a reusable [`DibSurface`] (interior mutability, so the old `&self` call
+/// sites keep compiling), then flushes that rectangle back — plain GDI text drawn before or
+/// after keeps its paint order.
 pub struct Gfx {
-    g: *mut GpGraphics,
+    target: HDC,
+    surf: RefCell<DibSurface>,
 }
 
 impl Gfx {
-    /// `GdipCreateFromHDC`; `None` when GDI+ could not start (call sites fall back to plain GDI).
+    /// Shapes render through a private DIB; construction cannot fail (call sites keep
+    /// handling `None`, which is now never produced).
     pub fn from_dc(hdc: HDC) -> Option<Gfx> {
-        unsafe {
-            let mut g: *mut GpGraphics = std::ptr::null_mut();
-            if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
-                return None;
-            }
-            GdipSetSmoothingMode(g, 4); // SmoothingModeAntiAlias
-            Some(Gfx { g })
-        }
+        Some(Gfx {
+            target: hdc,
+            surf: RefCell::new(DibSurface::new()),
+        })
     }
 
-    /// `0xAARRGGBB` as GDI+ expects it, from a `COLORREF` (`0x00BBGGRR`) plus alpha.
+    /// `0xAARRGGBB`, kept for call-site compatibility.
     pub const fn argb(color: u32, alpha: u32) -> u32 {
         (alpha << 24) | (color & 0xFF) << 16 | (color & 0xFF00) | ((color >> 16) & 0xFF)
     }
 
-    /// Anti-aliased rounded box: arcs exactly like the old hand-written path builder.
-    fn shape(&self, r: RectP, rad: f32, color_argb: u32) {
-        unsafe {
-            let (x, y) = (r.left as f32, r.top as f32);
-            let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
-            let d = (rad * 2.0).min(h).min(w).max(0.01);
-            let mut path: *mut GpPath = std::ptr::null_mut();
-            if GdipCreatePath(0, &mut path) != 0 || path.is_null() {
-                return;
-            }
-            GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-            GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-            GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-            GdipClosePathFigure(path);
-            let mut br: *mut GpSolidFill = std::ptr::null_mut();
-            if GdipCreateSolidFill(color_argb, &mut br) == 0 && !br.is_null() {
-                GdipFillPath(self.g, br as *mut GpBrush, path);
-                GdipDeleteBrush(br as *mut GpBrush);
-            }
-            GdipDeletePath(path);
+    /// Copies `r` from the target into the DIB so blending matches GDI+ semantics.
+    fn stage(&self, r: RectP) -> Option<RECT> {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return None;
         }
+        let mut surf = self.surf.borrow_mut();
+        if !surf.ensure_size(w, h) {
+            return None;
+        }
+        unsafe {
+            let _ = BitBlt(surf.hdc(), 0, 0, w, h, self.target, r.left, r.top, SRCCOPY);
+        }
+        Some(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        })
+    }
+
+    /// Blits the whole DIB back over `r`.
+    fn flush(&self, r: RectP) {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = BitBlt(
+                self.target,
+                r.left,
+                r.top,
+                w,
+                h,
+                self.surf.borrow().hdc(),
+                0,
+                0,
+                SRCCOPY,
+            );
+        }
+    }
+
+    /// Anti-aliased rounded box (radius `0` = square corners), GDI+-equivalent blending.
+    fn shape(&self, r: RectP, rad: f32, color_argb: u32) {
+        let Some(local) = self.stage(r) else {
+            return;
+        };
+        if let Some(mut px) = self.surf.borrow_mut().surface_mut() {
+            px.fill_rounded_rect(&local, rad, Rgba::from_argb(color_argb));
+        }
+        self.flush(r);
+    }
+
+    /// Anti-aliased filled circle in target coordinates.
+    pub fn fill_circle_argb(&self, cx: f32, cy: f32, rad: f32, color_argb: u32) {
+        let left = (cx - rad - 1.0).floor() as i32;
+        let top = (cy - rad - 1.0).floor() as i32;
+        let right = (cx + rad + 1.0).ceil() as i32;
+        let bottom = (cy + rad + 1.0).ceil() as i32;
+        let r = RectP {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        if self.stage(r).is_none() {
+            return;
+        }
+        if let Some(mut px) = self.surf.borrow_mut().surface_mut() {
+            px.fill_circle(
+                cx - left as f32,
+                cy - top as f32,
+                rad,
+                Rgba::from_argb(color_argb),
+            );
+        }
+        self.flush(r);
     }
 
     /// Solid box, square corners, plain `COLORREF`.
@@ -510,14 +559,6 @@ impl Gfx {
             );
         } else {
             self.shape(r, rad, fill_argb);
-        }
-    }
-}
-
-impl Drop for Gfx {
-    fn drop(&mut self) {
-        if !self.g.is_null() {
-            unsafe { GdipDeleteGraphics(self.g) };
         }
     }
 }

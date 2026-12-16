@@ -1,4 +1,5 @@
-//! RAII GDI primitives: fonts, double buffering, icons.
+//! RAII GDI primitives: fonts, double buffering, icons, DIB/SDF surfaces.
 
+pub mod dib;
 pub mod gdi;
 pub mod icon;
