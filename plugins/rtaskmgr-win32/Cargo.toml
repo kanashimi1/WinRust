@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+winrust-ui.workspace = true
+winrust-i18n.workspace = true
 winrust-common = { path = "../../common" }
 native-windows-gui = { version = "1.0.13", default-features = false, features = ["timer", "clipboard", "cursor", "tray-notification", "high-dpi", "embed-resource"] }
 sysinfo = { version = "0.40.3", default-features = false, features = ["system", "network", "disk"] }

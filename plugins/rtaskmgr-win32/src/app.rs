@@ -21,8 +21,6 @@ pub enum Btn {
     StartEnable,
     StartDisable,
     RuleDelete,
-    BoostOn,
-    BoostOff,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -118,7 +116,7 @@ impl Ui {
         )
     }
     pub fn has_table(&self) -> bool {
-        self.page_has_search() || self.page == Page::Boost
+        self.page_has_search()
     }
 }
 
@@ -140,8 +138,6 @@ pub enum Act {
     SvcStop,
     StartEnable,
     StartDisable,
-    BoostOn,
-    BoostOff,
     Export,
     SetTheme(u8),
     ToggleTray,
@@ -182,6 +178,14 @@ pub struct App {
     pub search_rect: Cell<R>,
     pub run_rect: Cell<R>,
     pub last_tick: Cell<Instant>,
+    /// Кросс-кадровое состояние ImUi вкладки «Ускорение».
+    pub im: RefCell<winrust_ui::imui::ImState>,
+    /// Кэш шрифтов ImUi по DPI.
+    pub im_fonts: RefCell<winrust_ui::render::gdi::DpiFontCache>,
+    /// Журнал декларативных твиков (SPEED_TWEAKS).
+    pub journal: RefCell<winrust_common::tweaks::Journal<winrust_common::tweaks::Win32Backend>>,
+    /// Действия, накопленные кадром ImUi; исполняются после EndPaint.
+    pub speed_actions: RefCell<Vec<crate::speed::SpeedAction>>,
 }
 
 fn layout_log_path() -> Option<&'static std::ffi::OsString> {
@@ -283,18 +287,6 @@ fn page_buttons(p: Page) -> Vec<(Btn, &'static str, char)> {
             (Btn::More, "", '\u{E712}'),
         ],
         Page::History => vec![(Btn::More, "", '\u{E712}')],
-        Page::Boost => vec![
-            (
-                Btn::BoostOn,
-                t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
-                '\u{E73E}',
-            ),
-            (
-                Btn::BoostOff,
-                t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
-                '\u{E711}',
-            ),
-        ],
         _ => vec![],
     }
 }
@@ -528,6 +520,7 @@ impl App {
                     Page::Performance => self.draw_performance(&g, &ui, &d, &lay),
                     Page::Insights => self.draw_insights(&g, &ui, &d, &lay),
                     Page::Settings => self.draw_settings(&g, &ui, &d, &lay),
+                    Page::Boost => crate::speed::draw_speed(self, &g, &ui, &d, &lay),
                     _ => self.draw_table(&g, &ui, &d, &lay),
                 }
                 self.draw_band(&g, &ui, &d, &lay);
@@ -585,6 +578,8 @@ impl App {
         drop(ui);
         self.place_search();
         self.place_run_input();
+        // действия ImUi-кадра исполняются после EndPaint: модальный confirm не вложится в WM_PAINT
+        crate::speed::run_actions(self);
     }
 
     /// Ставит поле поиска в шапку (оно настоящее, а рамка вокруг нарисована).
@@ -788,9 +783,7 @@ impl App {
             | Btn::SvcStop
             | Btn::StartEnable
             | Btn::StartDisable
-            | Btn::RuleDelete
-            | Btn::BoostOn
-            | Btn::BoostOff => {
+            | Btn::RuleDelete => {
                 let _ = d;
                 has_sel
             }
@@ -1130,6 +1123,8 @@ impl App {
             ui.rows.clear();
             ui.tip = None;
         }
+        // состояние ImUi прошлой страницы не должно «кликнуть» на новой
+        *self.im.borrow_mut() = winrust_ui::imui::ImState::default();
         self.search.set_text("");
         {
             let mut d = self.data.borrow_mut();
@@ -1260,8 +1255,6 @@ impl App {
             Btn::StartEnable => self.do_act(Act::StartEnable),
             Btn::StartDisable => self.do_act(Act::StartDisable),
             Btn::RuleDelete => self.do_act(Act::RuleDelete),
-            Btn::BoostOn => self.do_act(Act::BoostOn),
-            Btn::BoostOff => self.do_act(Act::BoostOff),
             Btn::More => {
                 let items = self.more_menu();
                 let r = self
@@ -1369,16 +1362,6 @@ impl App {
                 t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"),
                 Act::RuleDelete,
             )],
-            Page::Boost => vec![
-                MI::Item(
-                    t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"),
-                    Act::BoostOn,
-                ),
-                MI::Item(
-                    t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"),
-                    Act::BoostOff,
-                ),
-            ],
             _ => vec![],
         }
     }
@@ -1532,7 +1515,6 @@ impl App {
         match page {
             Page::Services => return self.act_service(&row, act),
             Page::Startup => return self.act_startup(&row, act),
-            Page::Boost => return self.act_boost(&row, act),
             Page::Rules => {
                 if act == Act::RuleDelete {
                     if let Ok(i) = row.key.parse::<usize>() {
@@ -1787,38 +1769,7 @@ impl App {
         self.toast(&msg);
     }
 
-    fn act_boost(&self, row: &Row, act: Act) {
-        let on = match act {
-            Act::BoostOn => true,
-            Act::BoostOff => false,
-            _ => return,
-        };
-        let Some(id) = crate::boost::Id::from_key(&row.key) else {
-            return;
-        };
-        if on && id == crate::boost::Id::Defender && !self.confirm(t!("Defender перестанет проверять кэши сборки и библиотеки игр (cargo, npm, pip, Steam, Epic…). Вредоносный файл в этих папках не будет найден при открытии. Включить?", "Defender will stop scanning build caches and game libraries (cargo, npm, pip, Steam, Epic…). A malicious file in those folders will not be caught when opened. Enable?", ja: "Defender はビルド キャッシュとゲーム ライブラリ (cargo、npm、pip、Steam、Epic…) のスキャンを停止します。これらのフォルダー内の悪意のあるファイルは、開いても検出されません。有効にしますか?", pt: "O Defender vai deixar de verificar caches de compilação e bibliotecas de jogos (cargo, npm, pip, Steam, Epic…). Um arquivo malicioso nessas pastas não será detectado ao ser aberto. Ativar?", zh: "Defender 将不再扫描编译缓存和游戏库（cargo、npm、pip、Steam、Epic…）。这些文件夹中的恶意文件在被打开时不会被拦截。要启用吗？", es: "Defender dejará de analizar las cachés de compilación y las bibliotecas de juegos (cargo, npm, pip, Steam, Epic…). Un archivo malicioso en esas carpetas no se detectará al abrirlo. ¿Activar?", de: "Defender prüft die Caches von Builds und Spielebibliotheken (cargo, npm, pip, Steam, Epic …) nicht mehr. Eine schädliche Datei in diesen Ordnern wird beim Öffnen nicht erkannt. Aktivieren?", fr: "Defender cessera d’analyser les caches de compilation et les bibliothèques de jeux (cargo, npm, pip, Steam, Epic…). Les fichiers malveillants présents dans ces dossiers ne seront pas détectés à leur ouverture. Activer ?", tr: "Defender derleme önbelleklerini ve oyun kitaplıklarını (cargo, npm, pip, Steam, Epic…) taramayı bırakacak. Bu klasörlerdeki kötü amaçlı dosyalar açıldığında yakalanmayabilir. Etkinleştirilsin mi?", tw: "Defender 將停止掃描建置快取與遊戲庫（cargo、npm、pip、Steam、Epic…）。開啟這些資料夾中的惡意檔案時將不會被攔截。確定要啟用嗎？")) {
-            return;
-        }
-        if on && id == crate::boost::Id::Vbs && !self.confirm(t!("Безопасность на основе виртуализации и целостность памяти выключатся после перезагрузки: вредоносному драйверу будет проще попасть в ядро. Включить?", "Virtualization-based security and memory integrity turn off after a reboot: a malicious driver gets into the kernel more easily. Turn on?", ja: "再起動後に仮想化ベースのセキュリティとメモリ整合性がオフになり、悪意のあるドライバーがカーネルに入り込みやすくなります。有効にしますか?", pt: "A segurança baseada em virtualização e a integridade de memória serão desligadas após reiniciar: um driver malicioso entra no kernel com mais facilidade. Ativar?", zh: "重启后将关闭基于虚拟化的安全性和内存完整性：恶意驱动更容易进入内核。要开启吗？", es: "La seguridad basada en virtualización y la integridad de memoria se desactivan tras reiniciar: un controlador malicioso entra en el kernel con más facilidad. ¿Activar?", de: "Die virtualisierungsbasierte Sicherheit und die Speicherintegrität werden nach einem Neustart ausgeschaltet: Ein schädlicher Treiber gelangt leichter in den Kernel. Einschalten?", fr: "La sécurité basée sur la virtualisation et l’intégrité de la mémoire seront désactivées après un redémarrage : un pilote malveillant pourra plus facilement accéder au noyau. Activer ?", tr: "Sanallaştırma tabanlı güvenlik ve bellek bütünlüğü yeniden başlatınca kapanır; kötü amaçlı sürücülerin çekirdeğe erişmesi kolaylaşır. Etkinleştirilsin mi?", tw: "重新啟動後將關閉虛擬化型安全性與記憶體完整性：惡意驅動程式將更容易進入核心。確定要開啟嗎？")) {
-            return;
-        }
-        // донор токена для программ, которые профиль запустит обратно: sihost.exe работает в каждом сеансе без повышения
-        let donors: Vec<u32> = self
-            .data
-            .borrow()
-            .procs
-            .iter()
-            .filter(|p| p.name.eq_ignore_ascii_case("sihost.exe"))
-            .map(|p| p.pid)
-            .collect();
-        match crate::boost::start(id, on, donors) {
-            Ok(()) => self.toast(&tf!("{}: выполняется…", "{}: running…", ja: "{}: 実行中…", pt: "{}: executando…", zh: "{}：正在运行…", es: "{}: en curso…", de: "{}: wird ausgeführt …", fr: "{} : en cours d’exécution…", tr: "{}: çalışıyor…", tw: "{}：正在執行…", id.title())),
-            Err(e) => self.toast(&format!("{}: {e}", id.title())),
-        }
-        self.rebuild();
-    }
-
-    fn confirm(&self, text: &str) -> bool {
+    pub fn confirm(&self, text: &str) -> bool {
         let p = nwg::MessageParams {
             title: t!("Подтверждение", "Confirmation", ja: "確認", pt: "Confirmação", zh: "确认", es: "Confirmación", de: "Bestätigung", tr: "Onay", tw: "確認"),
             content: text,
