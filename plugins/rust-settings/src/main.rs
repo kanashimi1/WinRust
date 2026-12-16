@@ -3,16 +3,19 @@
 // Pages: Display (resolution, refresh rate, scale, orientation, HDR, night light, arrangement of several displays by dragging), Sound (output/input
 // device, volume, mute, volume per app), Power & storage (battery, power plan, drives, disk cleanup), Network (adapters, Wi-Fi on every adapter:
 // radio, connect with a password or 802.1X user name/password, hidden networks, disconnect/forget on right click; mobile hotspot; VPN; proxy), Bluetooth (radio,
-// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, Right-click menu, About.
+// airplane mode, paired and nearby devices), Apps (installed programs, uninstall), Windows Update (check, install), Personalization, System tweaks, Right-click menu, About.
 // `page` is a name or an ms-settings: address; anything unknown opens the first page. Esc closes, Up/Down change the page.
 // A new resolution or refresh rate is temporary until confirmed: Enter keeps it, Esc or 15 s without a key goes back.
-// Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
-// written are the HKCU values in `pages()`, the proxy values, the display mode and layout, the audio volume/mute/default device,
-// Wi-Fi profiles through the WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting;
+// Rendering: one-pass ImUI (winrust-ui). Every frame is a function of the state: the page frame goes through ImUi (heading, spacer,
+// pin_bottom, remaining_rect), the rows live in a VirtualList inside that remaining rect and paint through the SDF Gfx with ImState
+// queries for hover/click/focus — no manual RECT layout, no hit-testing of our own, no GDI/GDI+ helpers, no retained widgets, no manual focus.
+// Themes: winrust-ui's TOML themes (ThemeId::ALL, ThemeTokens::load) — the hard-coded palettes are gone.
+// Language: winrust_i18n::{discover_locales, set_language} plus the shared lang.txt (current behaviour kept).
+// Registry goes through common::winapi; the System page's reversible tweaks go through common::tweaks::Journal (Win32Backend) with the
+// existing SPEED_TWEAKS / INSTALL_TWEAKS tables. Safety otherwise unchanged: only documented Win32/WinRT calls; written are the HKCU
+// values in `pages()`, the proxy values, the display mode and layout, the audio volume/mute/default device, Wi-Fi profiles through the
+// WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting, the journal;
 // started: a program's own uninstaller after a second click, and this exe again for the night-light filter. No shell, no strings run as commands.
-// Display: resolution, refresh rate, scale (undocumented DisplayConfig type -4, the one Windows' Settings uses), orientation, HDR.
-// Several displays: pick the display the rows act on, extend/duplicate/one screen only (confirmed like a resolution), make main.
-// shortcut: night light is a colour filter of our own (a gamma ramp kept by a helper process), not Windows' schedule-driven one (an undocumented per-build blob).
 #[macro_use]
 extern crate winrust_common;
 mod audio;
@@ -26,22 +29,48 @@ mod power;
 mod sys;
 mod wifi;
 mod wu;
-use std::{
-    cell::RefCell,
-    ptr::{null, null_mut},
-};
+use std::{cell::RefCell, ptr::null};
 use sys::wide;
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
-    NetworkManagement::WiFi::wlan_notification_acm_connection_complete,
-    System::{
-        LibraryLoader::GetModuleHandleW,
-        Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
-        SystemInformation::*,
+    Graphics::Gdi::{
+        ClientToScreen, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+        InvalidateRect,
     },
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    NetworkManagement::WiFi::wlan_notification_acm_connection_complete,
+    System::SystemInformation::*,
+    UI::{
+        HiDpi::GetDpiForSystem,
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+        },
+        WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, HWND_BROADCAST, KillTimer,
+            MF_STRING, PostMessageW, SW_HIDE, SetProcessDPIAware, SetTimer, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, TrackPopupMenu,
+        },
+    },
 };
+use winrust_common::style;
+use winrust_common::tweaks::{Journal, Win32Backend};
+use winrust_common::winapi::{self as wapi, RegRoot};
+use winrust_i18n::{discover_locales, set_language};
+use winrust_ui::dpi::{DpiScale, PhysicalPx};
+use winrust_ui::imui::{ImState, ImUi, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+use winrust_ui::render::gdi::{DoubleBufferedDc, DpiFontCache, FontRole, Gfx};
+use winrust_ui::theme::{ALL_THEMES, BAD, GOOD, ThemeId, ThemeTokens, WARN, rgb, rgb_parts};
+use winrust_ui::widgets::text_input::EditAction;
+use winrust_ui::widgets::{
+    MouseEv, PtP, RectP, TEXT_CENTER_ELLIPSIS, TEXT_LEFT_ELLIPSIS, TextInput, VirtualList,
+    draw_text_rect,
+};
+use winrust_ui::window::{
+    MouseInfo, WindowConfig, WindowEvent, WindowHandler, create_window, invalidate,
+    run_message_loop, set_timer,
+};
+
+const RIGHT_TEXT: u32 = DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+const WM_RBUTTONUP: u32 = 0x0205;
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const STORAGE_SENSE: &str =
@@ -49,6 +78,7 @@ const STORAGE_SENSE: &str =
 const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const WINRUST_ARP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRust";
 
+#[derive(Clone)]
 enum Row {
     /// On when the DWORD equals `on_when`; a missing value counts as `default`.
     Toggle {
@@ -80,6 +110,8 @@ enum Row {
     Menu(menu::Entry),
     /// An optional Windows update (id, title, picked): its switch picks it for "Install selected".
     Optional(String, String, bool),
+    /// A reversible system tweak (SPEED_TWEAKS / INSTALL_TWEAKS): the switch goes through the journal.
+    Tweak(Option<bool>, &'static winrust_common::tweaks::TweakSpec),
 }
 
 #[derive(Clone, Copy)]
@@ -112,26 +144,74 @@ enum Op {
     HotPass,           // asks for the hotspot's password
     UiLang,            // the language of every WinRust program
     WinRustAutoUpdate, // turns WinRust's scheduled auto-update on/off
+    AppTheme,          // the theme this program draws in (winrust-ui's TOML themes)
 }
 
-/// The languages the drop-down offers, in the order it shows them.
-const LANGS: [winrust_common::Lang; 12] = [
-    winrust_common::Lang::En,
-    winrust_common::Lang::Ru,
-    winrust_common::Lang::Ja,
-    winrust_common::Lang::Pt,
-    winrust_common::Lang::Zh,
-    winrust_common::Lang::Cs,
-    winrust_common::Lang::Es,
-    winrust_common::Lang::De,
-    winrust_common::Lang::Fr,
-    winrust_common::Lang::Tr,
-    winrust_common::Lang::ZhTw,
-    winrust_common::Lang::Ko,
-];
+// __CONT__
+
+/// The language code every WinRust program currently follows (`lang.txt`, the system language as a fallback).
+fn current_lang_code() -> String {
+    winrust_i18n::detect_language()
+}
 
 fn lang_text() -> String {
-    lang!().name().to_string()
+    let cur = current_lang_code();
+    discover_locales()
+        .into_iter()
+        .find(|m| m.code == cur)
+        .map(|m| m.native)
+        .unwrap_or_else(|| lang!().name().to_string())
+}
+
+/// The drop-down values: every installed locale's native name, the current one selected.
+fn locale_choices() -> Option<(Vec<String>, Option<usize>)> {
+    let locs = discover_locales();
+    let cur = current_lang_code();
+    let names: Vec<String> = locs.iter().map(|m| m.native.clone()).collect();
+    let pos = locs.iter().position(|m| m.code == cur);
+    (!names.is_empty()).then_some((names, pos))
+}
+
+/// Switches the interface language of every WinRust program: `lang.txt` for all of them, the
+/// catalog (winrust_i18n) and the inline strings for this one, then the broadcast the others follow.
+fn set_ui_language(code: &str) -> bool {
+    let written = winrust_i18n::language_file()
+        .map(|f| std::fs::write(&f, format!("{code}\n")).is_ok())
+        .unwrap_or(false);
+    set_language(code); // the locale catalog of this process
+    winrust_common::reload_lang(); // this window's inline strings follow lang.txt again
+    let m = style::msg();
+    unsafe {
+        PostMessageW(HWND_BROADCAST, m, 0, 0); // posted: cannot hang on a busy window
+    }
+    written
+}
+
+const SETTINGS_KEY: &str = r"Software\WinRust\Settings";
+
+/// The theme stored for this program, if the value names one of winrust-ui's TOML themes.
+fn stored_theme() -> Option<ThemeId> {
+    wapi::reg_get_sz(RegRoot::Hkcu, SETTINGS_KEY, "Theme")
+        .ok()
+        .flatten()
+        .and_then(|s| ThemeId::parse(&s))
+}
+
+/// The theme this window draws in right now.
+fn active_theme() -> ThemeId {
+    APP.with_borrow(|a| a.theme_id)
+}
+
+fn theme_text() -> String {
+    active_theme().name().to_string()
+}
+
+/// Stores and applies one of the built-in themes (the list of ThemeId::ALL).
+unsafe fn set_theme(hwnd: HWND, id: ThemeId) {
+    let _ = wapi::reg_set_sz(RegRoot::Hkcu, SETTINGS_KEY, "Theme", id.name());
+    APP.with_borrow_mut(|a| a.theme_id = id);
+    unsafe { frame(hwnd) };
+    invalidate(hwnd);
 }
 
 #[derive(Clone)]
@@ -153,27 +233,52 @@ enum Cmd {
 }
 
 const CONFIRM_SECS: u32 = 15;
-const WM_MOUSELEAVE: u32 = 0x02A3; // not in windows-sys' enabled modules
 
 struct Page {
     title: String,
     rows: Vec<Row>,
 }
 
-#[derive(Default)]
+/// The row's title in the interface language (the tables carry i18n keys of another crate).
+fn tweak_title(spec: &winrust_common::tweaks::TweakSpec) -> String {
+    match spec.id {
+        "ntfs_fast" => t!("Быстрый NTFS (без журнала доступа)", "Fast NTFS (no access-time journal)", ja: "高速 NTFS (アクセス時刻を記録しない)", pt: "NTFS rápido (sem registro de acesso)", zh: "高速 NTFS（不记录访问时间）", es: "NTFS rápido (sin registro de acceso)", de: "Schnelles NTFS (ohne Zugriffszeiten)", fr: "NTFS rapide (sans heures d’accès)", tr: "Hızlı NTFS (erişim zamanı yok)", tw: "快速 NTFS（不記錄存取時間）", ko: "빠른 NTFS(액세스 시간 없음)").into(),
+        "no_startup_delay" => t!("Запуск программ без задержки", "Programs start without the startup delay", ja: "プログラムを遅延なく起動", pt: "Programas iniciam sem atraso", zh: "程序启动无延迟", es: "Los programas arrancan sin retardo", de: "Programme starten ohne Verzögerung", fr: "Lancement des programmes sans délai", tr: "Programlar gecikmesiz başlar", tw: "程式啟動無延遲", ko: "프로그램 지연 없이 시작").into(),
+        "disable_p2p_updates" => t!("Обновления без P2P-раздачи", "Updates without P2P sharing", ja: "P2P 配信なしで更新", pt: "Atualizações sem compartilhamento P2P", zh: "更新不走 P2P 分发", es: "Actualizaciones sin P2P", de: "Updates ohne P2P-Verteilung", fr: "Mises à jour sans P2P", tr: "Güncellemeler P2P olmadan", tw: "更新不經 P2P 分送", ko: "P2P 공유 없이 업데이트").into(),
+        "disable_background_apps" => t!("Фоновые приложения выключены", "Background apps are off", ja: "バックグラウンド アプリを無効化", pt: "Apps em segundo plano desligados", zh: "关闭后台应用", es: "Las aplicaciones en segundo plano están apagadas", de: "Hintergrund-Apps sind aus", fr: "Applications en arrière-plan désactivées", tr: "Arka plan uygulamaları kapalı", tw: "背景應用程式已關閉", ko: "백그라운드 앱 꺼짐").into(),
+        "disable_vbs" => t!("Отключить VBS / HVCI", "Turn off VBS / HVCI", ja: "VBS / HVCI を無効化", pt: "Desativar VBS / HVCI", zh: "关闭 VBS / HVCI", es: "Desactivar VBS / HVCI", de: "VBS / HVCI ausschalten", fr: "Désactiver VBS / HVCI", tr: "VBS / HVCI kapat", tw: "停用 VBS / HVCI", ko: "VBS/HVCI 끄기").into(),
+        "install_disable_wsearch" => t!("Выключить службу поиска Windows", "Turn the Windows search service off", ja: "Windows 検索サービスを無効化", pt: "Desligar o serviço de pesquisa do Windows", zh: "关闭 Windows 搜索服务", es: "Apagar el servicio de búsqueda de Windows", de: "Den Windows-Suchdienst abschalten", fr: "Couper le service de recherche Windows", tr: "Windows arama hizmetini kapat", tw: "關閉 Windows 搜尋服務", ko: "Windows 검색 서비스 끄기").into(),
+        "install_ifeo_taskmgr" => t!("Диспетчер задач — WinRust", "Task Manager is WinRust", ja: "タスク マネージャーを WinRust に", pt: "Gerenciador de tarefas é o WinRust", zh: "任务管理器使用 WinRust", es: "El administrador de tareas es WinRust", de: "Der Task-Manager ist WinRust", fr: "Le Gestionnaire des tâches est WinRust", tr: "Görev Yöneticisi WinRust olur", tw: "工作管理員使用 WinRust", ko: "작업 관리자를 WinRust로").into(),
+        other => other.into(),
+    }
+}
+
+/// The row's description in the interface language (the tables carry i18n keys of another crate).
+fn tweak_desc(spec: &winrust_common::tweaks::TweakSpec) -> String {
+    match spec.id {
+        "ntfs_fast" => t!("Файлы перестают запоминать время последнего доступа", "Files stop remembering when they were last read", ja: "ファイルが最終アクセス時刻を記憶しなくなる", pt: "Os arquivos param de lembrar o último acesso", zh: "文件不再记录最后访问时间", es: "Los archivos dejan de recordar el último acceso", de: "Dateien merken sich den letzten Zugriff nicht mehr", fr: "Les fichiers ne retiennent plus leur dernier accès", tr: "Dosyalar son erişimi artık kaydetmez", tw: "檔案不再記住最後存取時間", ko: "파일이 마지막 읽은 시간을 기록하지 않음").into(),
+        "no_startup_delay" => t!("Windows не ждёт после входа в систему", "Windows does not wait after signing in", ja: "サインイン後の待ち時間をなくす", pt: "O Windows não espera depois do login", zh: "登录后 Windows 不再等待", es: "Windows no espera tras iniciar sesión", de: "Windows wartet nach der Anmeldung nicht", fr: "Windows n’attend plus après la connexion", tr: "Windows, oturum açtıktan sonra beklemez", tw: "登入後 Windows 不再等待", ko: "로그인 후 Windows가 기다리지 않음").into(),
+        "disable_p2p_updates" => t!("Обновления приходят только с Microsoft", "Updates come from Microsoft only", ja: "更新は Microsoft からのみ受ける", pt: "Atualizações vêm só da Microsoft", zh: "更新只从微软获取", es: "Las actualizaciones llegan solo de Microsoft", de: "Updates kommen nur von Microsoft", fr: "Les mises à jour viennent uniquement de Microsoft", tr: "Güncellemeler yalnızca Microsoft’tan gelir", tw: "更新只從 Microsoft 取得", ko: "업데이트를 Microsoft에서만 받음").into(),
+        "disable_background_apps" => t!("Программы не работают в фоне сами по себе", "Programs stop working in the background on their own", ja: "プログラムが勝手にバックグラウンドで動かない", pt: "Os programas param de rodar em segundo plano por conta própria", zh: "程序不再自行在后台运行", es: "Los programas dejan de funcionar en segundo plano por su cuenta", de: "Programme laufen nicht mehr von selbst im Hintergrund", fr: "Les programmes ne tournent plus en arrière-plan d’eux-mêmes", tr: "Programlar kendiliğinden arka planda çalışmaz", tw: "程式不再自行在背景執行", ko: "프로그램이 스스로 백그라운드에서 작동하지 않음").into(),
+        "disable_vbs" => t!("Память и игры без накладных расходов виртуализации", "Memory and games without the virtualization overhead", ja: "メモリとゲームから仮想化の負荷をなくす", pt: "Memória e jogos sem o custo da virtualização", zh: "内存和游戏不再承担虚拟化开销", es: "Memoria y juegos sin el sobrecoste de la virtualización", de: "Speicher und Spiele ohne Virtualisierungs-Overhead", fr: "Mémoire et jeux sans le coût de la virtualisation", tr: "Bellek ve oyunlar sanallaştırma yükü olmadan", tw: "記憶體與遊戲不再負擔虛擬化成本", ko: "가상화 부담 없이 메모리와 게임 사용").into(),
+        "install_disable_wsearch" => t!("Диск больше не индексируется непрерывно", "The disk stops being indexed continuously", ja: "ディスクの常時インデックス化をやめる", pt: "O disco para de ser indexado continuamente", zh: "磁盘不再被持续索引", es: "El disco deja de indexarse continuamente", de: "Die Festplatte wird nicht mehr laufend indiziert", fr: "Le disque cesse d’être indexé en continu", tr: "Disk sürekli dizinlenmez", tw: "磁碟不再被持續建立索引", ko: "디스크가 계속 색인되지 않음").into(),
+        "install_ifeo_taskmgr" => t!("Ctrl+Shift+Esc открывает WinRust", "Ctrl+Shift+Esc opens WinRust", ja: "Ctrl+Shift+Esc で WinRust を開く", pt: "Ctrl+Shift+Esc abre o WinRust", zh: "Ctrl+Shift+Esc 打开 WinRust", es: "Ctrl+Shift+Esc abre WinRust", de: "Strg+Umschalt+Esc öffnet WinRust", fr: "Ctrl+Maj+Échap ouvre WinRust", tr: "Ctrl+Shift+Esc WinRust’ı açar", tw: "Ctrl+Shift+Esc 開啟 WinRust", ko: "Ctrl+Shift+Esc가 WinRust를 엶").into(),
+        other => other.into(),
+    }
+}
+
+fn again_text() -> &'static str {
+    t!("Нажмите ещё раз…", "Click once more…", ja: "もう一度クリック…", pt: "Clique mais uma vez…", zh: "请再点击一次…", es: "Haz clic otra vez…", de: "Noch einmal klicken …", fr: "Cliquez à nouveau…", tr: "Bir kez daha tıkla…", tw: "請再點一次…", ko: "한 번 더 클릭…")
+}
+
 struct App {
     pages: Vec<Page>,
     page: usize,
     dpi: i32,
-    fonts: [isize; 6],                          // see refresh_fonts
-    mono: bool,   // the fonts are the monospace ones of the terminal/tiling styles
     pending: u32, // seconds left to confirm a display change; 0 = nothing to confirm
     drag: Option<audio::Src>, // a volume slider is being dragged
-    scroll: i32,  // how far the rows are scrolled up, logical px
-    hover: Option<usize>, // the clickable row under the pointer
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
-    edit: isize,  // its text field (HWND), 0 when no prompt
-    brush: isize, // the field's background brush
+    edit: TextInput, // the field of the open prompt (its text is wiped when it closes)
     msg: Option<String>, // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,                  // network refreshes since start: every 8th also scans
@@ -182,9 +287,48 @@ struct App {
     layout: Vec<display::Mon>,   // the displays as the picture shows them
     armed: Option<String>, // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    theme_id: ThemeId,     // the TOML theme this window draws in
+    im: ImState,           // hover, pressed, click release, keyboard focus (the one-pass UI state)
+    nav: VirtualList,      // the sidebar list of pages
+    list: VirtualList,     // the rows of the open page (O(1): only the visible ones are painted)
+    fonts: DpiFontCache,   // body/heads/mono fonts, resolved per scale
+    journal: Option<Journal<Win32Backend>>, // the undo log of the System page's tweaks
+    acts: Vec<Act>, // clicks found while painting, applied after the frame (they re-enter the state)
+    list_rc: RectP, // where the rows painted this frame (hit tests, the drop-down's anchor)
 }
 
-/// A display being dragged in the arrangement picture (desktop pixels).
+impl Default for App {
+    fn default() -> Self {
+        App {
+            pages: Vec::new(),
+            page: 0,
+            dpi: 96,
+            pending: 0,
+            drag: None,
+            prompt: None,
+            edit: TextInput::new(),
+            msg: None,
+            connecting: None,
+            ticks: 0,
+            pick: None,
+            arr: None,
+            layout: Vec::new(),
+            armed: None,
+            apps: None,
+            theme_id: stored_theme()
+                .or_else(|| ThemeId::from_legacy_style(style::style().name()))
+                .unwrap_or(ThemeId::Ruby),
+            im: ImState::default(),
+            nav: VirtualList::new(0, NAV_H as f32).with_gap(2.0),
+            list: VirtualList::new(0, ROW_H as f32),
+            fonts: DpiFontCache::new(),
+            journal: None,
+            acts: Vec::new(),
+            list_rc: RectP::EMPTY,
+        }
+    }
+}
+
 struct ArrDrag {
     idx: usize,
     grab: (i32, i32), // pointer minus the display's corner
@@ -200,7 +344,6 @@ struct Pick {
     cur: Option<usize>,
     hover: Option<usize>,
     top: usize, // first visible item when the list is longer than PICK_MAX
-    t0: std::time::Instant,
 }
 
 const PICK_ROW: i32 = 36;
@@ -220,17 +363,8 @@ enum Prompt {
     HotPass,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
-
 fn is_on(val: Option<u32>, on_when: u32, default: u32) -> bool {
     val.unwrap_or(default) == on_when
-}
-
-fn row_at(y: i32, top: i32, h: i32, n: usize) -> Option<usize> {
-    if y < top {
-        return None;
-    }
-    let i = ((y - top) / h) as usize;
-    (i < n).then_some(i)
 }
 
 fn os_name(product: &str, build: u32) -> String {
@@ -247,7 +381,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Words that select each page, in the order of `pages()`.
-const PAGE_KEYS: [&[&str]; 10] = [
+const PAGE_KEYS: [&[&str]; 11] = [
     &["display"],
     &["sound"],
     &["power", "battery", "storage"],
@@ -257,12 +391,15 @@ const PAGE_KEYS: [&[&str]; 10] = [
     &["update"],
     &["personal", "color", "theme"],
     &["contextmenu", "rightclick"],
+    &["tweaks", "speed", "system"],
     &["about"],
 ];
 
-/// The page a name or an ms-settings: address points at; the first page when nothing matches.
 fn page_for(arg: &str) -> usize {
     let a = arg.to_ascii_lowercase();
+    if a == "about" || a == "ms-settings:about" {
+        return ABOUT_PAGE;
+    }
     PAGE_KEYS
         .iter()
         .position(|ks| ks.iter().any(|k| a.contains(k)))
@@ -359,15 +496,17 @@ fn listed(op: Op) -> bool {
             | Op::InDev
             | Op::Night
             | Op::UiLang
+            | Op::AppTheme
     ) || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
 /// The values a list offers and the index of the current one. None when there is nothing to choose.
 fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
-        Op::UiLang => (
-            LANGS.iter().map(|l| l.name().to_string()).collect(),
-            LANGS.iter().position(|l| *l == lang!()),
+        Op::UiLang => locale_choices().unwrap_or((Vec::new(), None)),
+        Op::AppTheme => (
+            ALL_THEMES.iter().map(|t| t.name().to_string()).collect(),
+            ALL_THEMES.iter().position(|&t| t == active_theme()),
         ),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
@@ -425,7 +564,6 @@ fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     (!list.0.is_empty()).then_some(list)
 }
 
-/// Applies entry `i` of `choices(op)`. Display modes are temporary until confirmed (the 15 s countdown in the bottom bar).
 unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
     let confirm = || unsafe {
         APP.with_borrow_mut(|a| a.pending = CONFIRM_SECS);
@@ -458,10 +596,11 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::Scale, _) => drop(display::set_scale_index(i)),
         (Op::Monitor, _) => display::select_monitor(i),
         (Op::UiLang, _) => {
-            if let Some(&l) = LANGS.get(i)
-                && l != lang!()
+            if let Some(m) = discover_locales().get(i)
+                && m.code != current_lang_code()
             {
-                let written = winrust_common::set_lang(l);
+                let code = m.code.clone();
+                let written = set_ui_language(&code);
                 // the titles and rows of this window are read again right away; the other programs follow the broadcast
                 APP.with_borrow_mut(|a| a.pages = pages());
                 unsafe { refresh_page(hwnd) };
@@ -482,6 +621,11 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
                             zh: "只有这个窗口切换了：无法写入 %ProgramData%\\WinRust\\lang.txt。请以管理员身份运行安装程序，才能让所有程序都生效。", es: "Solo cambió esta ventana: no se pudo escribir %ProgramData%\\WinRust\\lang.txt. Ejecuta el instalador como administrador para aplicar el idioma en todas.", de: "Nur dieses Fenster wurde umgestellt: %ProgramData%\\WinRust\\lang.txt konnte nicht geschrieben werden. Führen Sie das Setup als Administrator aus, um die Sprache überall zu übernehmen.", fr: "La langue n’a changé que dans cette fenêtre : impossible d’écrire %ProgramData%\\WinRust\\lang.txt. Relancez l’installeur en tant qu’administrateur pour appliquer la langue partout.", tr: "Yalnızca bu pencerenin dili değişti: %ProgramData%\\WinRust\\lang.txt yazılamadı. Her yerde uygulamak için kurucuyu yönetici olarak aç.", tw: "僅切換此視窗：無法寫入 %ProgramData%\\WinRust\\lang.txt。請以系統管理員身分執行安裝程式，以套用至所有程式。", ko: "이 창에만 언어가 적용되었습니다. %ProgramData%\\WinRust\\lang.txt에 쓸 수 없습니다. 모든 프로그램에 적용하려면 설치 프로그램을 관리자 권한으로 실행하세요."
                         )
                     }.to_string());
+            }
+        }
+        (Op::AppTheme, _) => {
+            if let Some(&id) = ALL_THEMES.get(i) {
+                unsafe { set_theme(hwnd, id) };
             }
         }
         (Op::Topology, _) => {
@@ -521,50 +665,9 @@ unsafe fn open_pick(hwnd: HWND, op: Op, row: usize) {
             cur,
             hover: cur,
             top,
-            t0: std::time::Instant::now(),
         })
     });
-    unsafe { SetTimer(hwnd, 4, 15, None) }; // animation frames
-}
-
-/// Where the open list sits (device px), how many items show, and whether it opens downward from its row.
-fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)> {
-    let pk = a.pick.as_ref()?;
-    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    let (cl, cr) = col(cw, a.dpi);
-    let scroll = a.scroll.min(max_scroll(
-        a.pages.get(a.page).map_or(0, |pg| pg.rows.len()),
-        ch * 96 / a.dpi.max(1),
-    ));
-    let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
-    let n = pk.items.len().min(PICK_MAX);
-    let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));
-    let left = cr - w - p(6);
-    let down = row_top + p(ROW_H) + h + p(12) <= ch || row_top - h < p(12);
-    let top = if down {
-        row_top + p(ROW_H) - p(2)
-    } else {
-        row_top - h + p(2)
-    };
-    Some((
-        RECT {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        },
-        n,
-        down,
-    ))
-}
-
-/// The list item under (x, y), as an index into its items.
-fn pick_item(a: &App, cw: i32, ch: i32, x: i32, y: i32) -> Option<usize> {
-    let (r, n, _) = pick_geom(a, cw, ch)?;
-    let row = a.dpi * PICK_ROW / 96;
-    let pad = a.dpi * 6 / 96;
-    (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32)
-        .then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
+    invalidate(hwnd);
 }
 
 fn night_labels() -> Vec<String> {
@@ -621,6 +724,8 @@ const BT_PAGE: usize = 4;
 const APPS_PAGE: usize = 5;
 const WU_PAGE: usize = 6;
 const MENU_PAGE: usize = 8;
+const TWEAKS_PAGE: usize = 9;
+const ABOUT_PAGE: usize = 10;
 
 thread_local! { static EXPANDED: RefCell<Option<String>> = const { RefCell::new(None) } } // the adapter whose details show
 thread_local! { static RADIO: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) } }
@@ -636,16 +741,6 @@ fn sound_muted() -> Option<bool> {
 
 fn mic_muted() -> Option<bool> {
     audio::muted(true)
-}
-
-/// Lit bars (1..=4) for a WLAN signal quality (0..=100).
-fn bars(q: u32) -> u32 {
-    match q {
-        0..=19 => 1,
-        20..=44 => 2,
-        45..=69 => 3,
-        _ => 4,
-    }
 }
 
 fn wifi_note(n: &wifi::Net) -> String {
@@ -995,7 +1090,12 @@ fn menu_rows() -> Vec<Row> {
 }
 
 /// The rows of the pages that change by themselves; the others are built once.
-fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
+fn dynamic(
+    page: usize,
+    apps: &mut Option<Vec<ext::App>>,
+    journal: Option<&Journal<Win32Backend>>,
+) -> Option<Vec<Row>> {
+    use winrust_common::tweaks::{INSTALL_TWEAKS, SPEED_TWEAKS};
     match page {
         0 => Some(display_rows()),
         1 => Some(sound_rows()),
@@ -1005,12 +1105,49 @@ fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<Vec<Row>> {
         APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
+        TWEAKS_PAGE => {
+            let head = |s: &str| Row::Header(s.into());
+            let mut rows = vec![head(
+                t!("Быстродействие", "Speed", ja: "速さ", pt: "Desempenho", zh: "性能", es: "Rendimiento", de: "Geschwindigkeit", fr: "Performance", tr: "Hız", tw: "效能", ko: "속도"),
+            )];
+            rows.extend(
+                SPEED_TWEAKS
+                    .iter()
+                    .map(|spec| Row::Tweak(state_of(journal, spec), spec)),
+            );
+            rows.push(head(t!("Установка", "Installation", ja: "インストール", pt: "Instalação", zh: "安装", es: "Instalación", de: "Installation", fr: "Installation", tr: "Kurulum", tw: "安裝", ko: "설치")));
+            rows.extend(
+                INSTALL_TWEAKS
+                    .iter()
+                    .map(|spec| Row::Tweak(state_of(journal, spec), spec)),
+            );
+            if journal.is_none() {
+                rows.push(Row::Info(
+                    t!("Журнал твиков недоступен", "The tweaks journal is unavailable", ja: "調整ジャーナルを利用できません", pt: "O diário de ajustes está indisponível", zh: "调整日志不可用", es: "El diario de ajustes no está disponible", de: "Das Optimierungs-Journal ist nicht verfügbar", fr: "Le journal des réglages est indisponible", tr: "Ayarlama günlüğü kullanılamıyor", tw: "調整日誌無法使用", ko: "조정 저널을 사용할 수 없음").into(),
+                    String::new(),
+                ));
+            }
+            Some(rows)
+        }
         _ => None,
     }
 }
 
+/// The tweak's switch state (None: the journal is unavailable, the row draws disabled).
+fn state_of(
+    journal: Option<&Journal<Win32Backend>>,
+    spec: &winrust_common::tweaks::TweakSpec,
+) -> Option<bool> {
+    journal.and_then(|j| j.is_applied(spec).ok())
+}
+
 fn pages() -> Vec<Page> {
-    let reg = |n| sys::string(HKEY_LOCAL_MACHINE, NT, n).unwrap_or_default();
+    let reg = |n: &str| {
+        wapi::reg_get_sz(RegRoot::Hklm, NT, n)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
     let build: u32 = reg("CurrentBuild").parse().unwrap_or(0);
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
@@ -1032,6 +1169,7 @@ fn pages() -> Vec<Page> {
             title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化", es: "Personalización", de: "Personalisierung", fr: "Personnalisation", tr: "Kişiselleştirme", tw: "個人化", ko: "개인 설정").into(),
             rows: vec![
                 Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어").into(), lang_text, Op::UiLang),
+                Row::Cycle(t!("Тема оформления", "App theme", ja: "アプリのテーマ", pt: "Tema do aplicativo", zh: "应用主题", es: "Tema de la aplicación", de: "Design der App", fr: "Thème de l’application", tr: "Uygulama teması", tw: "應用程式主題", ko: "앱 테마").into(), theme_text, Op::AppTheme),
                 head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景", es: "Fondo de escritorio", de: "Desktophintergrund", fr: "Arrière-plan du bureau", tr: "Masaüstü arka planı", tw: "桌面背景", ko: "바탕 화면 배경")),
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
                 head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양")),
@@ -1042,6 +1180,10 @@ fn pages() -> Vec<Page> {
             ],
         },
         Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单", es: "Menú contextual", de: "Kontextmenü", fr: "Menu contextuel", tr: "Sağ tık menüsü", tw: "右鍵選單", ko: "마우스 오른쪽 버튼 메뉴").into(), rows: menu_rows() },
+        Page {
+            title: t!("Система", "System", ja: "システム", pt: "Sistema", zh: "系统", es: "Sistema", de: "System", fr: "Système", tr: "Sistem", tw: "系統", ko: "시스템").into(),
+            rows: vec![], // read when the page opens
+        },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于", es: "Acerca de", de: "Info", fr: "À propos", tr: "Hakkında", tw: "關於", ko: "정보").into(),
             rows: vec![
@@ -1074,7 +1216,10 @@ fn winrust_version() -> String {
             return v.to_string();
         }
     }
-    if let Some(v) = sys::string(HKEY_LOCAL_MACHINE, WINRUST_ARP, "DisplayVersion") {
+    if let Some(v) = wapi::reg_get_sz(RegRoot::Hklm, WINRUST_ARP, "DisplayVersion")
+        .ok()
+        .flatten()
+    {
         let v = v.trim();
         if !v.is_empty() {
             return if v.starts_with('v') {
@@ -1088,10 +1233,12 @@ fn winrust_version() -> String {
 }
 
 fn winrust_autoupdate_on() -> Option<bool> {
-    winrust_home()
-        .join("WinRust.exe")
-        .is_file()
-        .then(|| sys::dword(HKEY_LOCAL_MACHINE, WINRUST_ARP, "AutoUpdate") != Some(0))
+    winrust_home().join("WinRust.exe").is_file().then(|| {
+        wapi::reg_get_dword(RegRoot::Hklm, WINRUST_ARP, "AutoUpdate")
+            .ok()
+            .flatten()
+            != Some(0)
+    })
 }
 
 fn set_winrust_autoupdate(on: bool) {
@@ -1128,671 +1275,7 @@ fn set_winrust_autoupdate(on: bool) {
     });
 }
 
-/// `a` -> `b` by `t` (0..1), per channel.
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| ((a >> s & 255) as f32 * (1.0 - t) + (b >> s & 255) as f32 * t) as u32;
-    ch(0) | ch(8) << 8 | ch(16) << 16
-}
-
-/// The colours of the shared WinRust style (the topbar settings window picks it), derived once per paint: quiet surfaces a few
-/// percent lighter than the background, hairline separators, one accent.
-struct Theme {
-    bg: u32,
-    side: u32,
-    card: u32,
-    sep: u32,
-    hover: u32,
-    sel: u32,
-    accent: u32,
-    fg: u32,
-    dim: u32,
-    off: u32,
-    square: bool,
-}
-
-fn theme() -> Theme {
-    let p = winrust_common::style::pal();
-    let up = |t: f32| mix(p.bg, p.text, t);
-    let card = winrust_common::style::card();
-    Theme {
-        bg: p.bg,
-        side: up(0.03),
-        card,
-        sep: up(0.1),
-        hover: mix(card, p.text, 0.045),
-        sel: up(0.1),
-        accent: p.accent,
-        fg: p.text,
-        dim: p.dim,
-        off: up(0.2),
-        square: winrust_common::style::style().square(),
-    }
-}
-
-use winrust_common::style::rgb;
-
-/// Icon and tile colour of each page, in the order of `pages()` (the coloured squares of macOS' System Settings).
-const ICONS: [(&str, u32); 10] = [
-    ("\u{E7F4}", rgb(10, 132, 255)),
-    ("\u{E767}", rgb(255, 55, 95)),
-    ("\u{E7E8}", rgb(48, 209, 88)),
-    ("\u{E774}", rgb(50, 173, 230)),
-    ("\u{E702}", rgb(0, 122, 255)),
-    ("\u{E71D}", rgb(255, 159, 10)),
-    ("\u{E895}", rgb(52, 199, 89)),
-    ("\u{E771}", rgb(191, 90, 242)),
-    ("\u{E8FD}", rgb(255, 159, 10)),
-    ("\u{E946}", rgb(142, 142, 147)),
-];
-
-/// Fills `r`; `d` is the corner diameter (0 = square corners). Rounded shapes go through GDI+ for smooth edges;
-/// a GDI+ graphics per call keeps the order with the GDI text in between and follows the DC's clip.
-unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
-    use windows_sys::Win32::Graphics::GdiPlus::*;
-    unsafe {
-        if r.right <= r.left || r.bottom <= r.top {
-            return;
-        }
-        if d <= 0 {
-            let b = CreateSolidBrush(color);
-            FillRect(dc, &r, b);
-            DeleteObject(b as _);
-            return;
-        }
-        let mut g = null_mut();
-        if GdipCreateFromHDC(dc, &mut g) != Ok {
-            return;
-        }
-        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-        let (x, y, w, h) = (
-            r.left as f32,
-            r.top as f32,
-            (r.right - r.left) as f32,
-            (r.bottom - r.top) as f32,
-        );
-        let d = (d as f32).min(w).min(h);
-        let mut path = null_mut();
-        GdipCreatePath(FillModeAlternate, &mut path);
-        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-        GdipClosePathFigure(path);
-        let mut br = null_mut();
-        GdipCreateSolidFill(
-            0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255),
-            &mut br,
-        );
-        GdipFillPath(g, br as *mut GpBrush, path);
-        GdipDeleteBrush(br as *mut GpBrush);
-        GdipDeletePath(path);
-        GdipDeleteGraphics(g);
-    }
-}
-
-unsafe fn text(dc: HDC, font: isize, s: &str, mut r: RECT, color: u32, flags: u32) {
-    unsafe {
-        SelectObject(dc, font as _);
-        SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, color);
-        DrawTextW(
-            dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut r,
-            flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-    }
-}
-
-/// Width of one line of `s` in `font` (device px).
-unsafe fn text_width(dc: HDC, font: isize, s: &str) -> i32 {
-    unsafe {
-        SelectObject(dc, font as _);
-        let mut r = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        DrawTextW(
-            dc,
-            wide(s).as_ptr(),
-            -1,
-            &mut r,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        r.right
-    }
-}
-
-const SIDE: i32 = 248;
-const ROW_H: i32 = 52;
-const ROWS_TOP: i32 = 84;
-const NAV_TOP: i32 = 14;
-const NAV_H: i32 = 40;
-const COL_MAX: i32 = 760;
-
-/// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
-fn col(cw: i32, dpi: i32) -> (i32, i32) {
-    let p = |v: i32| v * dpi / 96;
-    let avail = cw - p(SIDE);
-    let w = (avail - p(64)).min(p(COL_MAX)).max(p(200));
-    let l = p(SIDE) + ((avail - w) / 2).max(p(16));
-    (l, l + w)
-}
-
-/// Left and right end of the volume slider's bar for a client width `cw`.
-fn track(cw: i32, dpi: i32) -> (i32, i32) {
-    let p = |v: i32| v * dpi / 96;
-    let (_, r) = col(cw, dpi);
-    (r - p(18 + 220), r - p(18))
-}
-
-/// The volume (0..=1) a click or drag at `x` means.
-fn slider_value(x: i32, l: i32, r: i32) -> f32 {
-    (((x - l) as f32 / (r - l).max(1) as f32).clamp(0.0, 1.0) * 100.0).round() / 100.0
-}
-
-/// Desktop pixels <-> device pixels of the arrangement picture.
-struct Map {
-    s: f32,
-    cx: f32,
-    cy: f32,
-    ox: f32,
-    oy: f32,
-}
-
-impl Map {
-    fn dev(&self, x: i32, y: i32) -> (i32, i32) {
-        (
-            (self.ox + (x as f32 - self.cx) * self.s) as i32,
-            (self.oy + (y as f32 - self.cy) * self.s) as i32,
-        )
-    }
-    fn desk(&self, x: i32, y: i32) -> (i32, i32) {
-        (
-            ((x as f32 - self.ox) / self.s + self.cx) as i32,
-            ((y as f32 - self.oy) / self.s + self.cy) as i32,
-        )
-    }
-}
-
-/// Fits the displays into `bx`, with room around them to drag a display to the other side.
-fn arr_map(mons: &[display::Mon], bx: RECT) -> Map {
-    let l = mons.iter().map(|m| m.x).min().unwrap_or(0);
-    let t = mons.iter().map(|m| m.y).min().unwrap_or(0);
-    let r = mons.iter().map(|m| m.x + m.w).max().unwrap_or(1);
-    let b = mons.iter().map(|m| m.y + m.h).max().unwrap_or(1);
-    let (w, h) = (
-        ((r - l) as f32 * 1.8).max(1.0),
-        ((b - t) as f32 * 1.8).max(1.0),
-    );
-    let s = ((bx.right - bx.left) as f32 / w)
-        .min((bx.bottom - bx.top) as f32 / h)
-        .max(0.0001);
-    Map {
-        s,
-        cx: (l + r) as f32 / 2.0,
-        cy: (t + b) as f32 / 2.0,
-        ox: (bx.left + bx.right) as f32 / 2.0,
-        oy: (bx.top + bx.bottom) as f32 / 2.0,
-    }
-}
-
-/// The picture's rectangle on screen (device px), from the page's first arrangement slot.
-fn arr_box(a: &App, cw: i32) -> Option<RECT> {
-    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    let i = a
-        .pages
-        .get(a.page)?
-        .rows
-        .iter()
-        .position(|r| matches!(r, Row::Arrange(0)))?;
-    let (cl, cr) = col(cw, a.dpi);
-    let top = p(ROWS_TOP + ROW_H * i as i32 - a.scroll);
-    Some(RECT {
-        left: cl + p(16),
-        top: top + p(10),
-        right: cr - p(16),
-        bottom: top + p(ROW_H * 4) - p(10),
-    })
-}
-
-/// The most the rows of `rows` rows can be scrolled in a client area `ch` px high (logical px).
-fn max_scroll(rows: usize, ch: i32) -> i32 {
-    (ROWS_TOP + ROW_H * rows as i32 + 24 - ch).max(0)
-}
-
-/// Paints the title bar and border in the style's colours (Windows 11; older Windows ignores the calls and keeps its own).
-unsafe fn frame(hwnd: HWND) {
-    let t = theme();
-    let set = |attr: u32, v: u32| unsafe {
-        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            hwnd,
-            attr,
-            &v as *const u32 as _,
-            4,
-        )
-    };
-    set(20, !winrust_common::style::style().light() as u32); // dark caption buttons, except on the light style
-    set(35, t.side); // caption colour: one surface with the sidebar
-    set(36, t.fg); // caption text
-    set(34, t.sep); // border
-    set(33, if t.square { 1 } else { 2 }); // corners: square / round
-}
-
-/// (Re)creates the fonts when the style's face (Segoe UI Variable / Consolas) differs from the one in use.
-/// 0 body, 1 page title, 2 icons, 3 small text, 4 section headers, 5 small icons.
-fn refresh_fonts() {
-    let mono = winrust_common::style::style().mono();
-    APP.with_borrow_mut(|a| {
-        if a.fonts[0] != 0 && a.mono == mono {
-            return;
-        }
-        let font = |h: f32, w: i32, face: &str| unsafe {
-            CreateFontW(
-                -((h * a.dpi as f32 / 96.0).round() as i32),
-                0,
-                0,
-                0,
-                w,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                wide(face).as_ptr(),
-            ) as isize
-        };
-        let (face, icons) = (
-            winrust_common::style::ui_face(),
-            winrust_common::style::icon_face(),
-        );
-        let new = [
-            font(14.5, 400, face),
-            font(28.0, 600, face),
-            font(16.0, 400, icons),
-            font(12.0, 400, face),
-            font(12.5, 600, face),
-            font(13.0, 400, icons),
-        ];
-        for f in a.fonts.into_iter().filter(|&f| f != 0) {
-            unsafe { DeleteObject(f as _) };
-        }
-        (a.fonts, a.mono) = (new, mono);
-    });
-}
-
-unsafe fn paint(hwnd: HWND) {
-    unsafe {
-        refresh_fonts();
-        let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let dc = BeginPaint(hwnd, &mut ps);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (cw, ch) = (rc.right, rc.bottom);
-        let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, cw, ch));
-        let old = SelectObject(mem, bmp);
-        let t = theme();
-        APP.with_borrow(|a| {
-            let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-            let rd = |v: i32| if t.square { 0 } else { p(v) };
-            let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
-            let [body, title, icon, small, section, icon_s] = a.fonts;
-            // a switch at the right end of `inner`: None is drawn disabled
-            let switch = |inner: RECT, r: RECT, on: Option<bool>| {
-                let (w, h) = (p(42), p(24));
-                let (l, tp) = (inner.right - w, r.top + (r.bottom - r.top - h) / 2);
-                let lit = on == Some(true);
-                let track = if lit { t.accent } else if on.is_none() { mix(t.card, t.off, 0.5) } else { t.off };
-                shape(mem, RECT { left: l, top: tp, right: l + w, bottom: tp + h }, track, rd(h));
-                let k = h - p(4);
-                let kx = if lit { l + w - k - p(2) } else { l + p(2) };
-                shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
-            };
-            shape(mem, rc, t.bg, 0);
-            // sidebar: one surface with the title bar, a hairline to the content
-            winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
-            shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
-            shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
-            for (i, pg) in a.pages.iter().enumerate() {
-                let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
-                let sel = i == a.page;
-                if sel {
-                    shape(mem, r, t.sel, rd(8));
-                }
-                let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
-                let s = p(26);
-                let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
-                if t.square {
-                    text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
-                } else {
-                    shape(mem, tr, tile, p(14));
-                    text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
-                }
-                text(mem, body, &pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
-            }
-            let Some(pg) = a.pages.get(a.page) else { return };
-            let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
-            // rows scroll under the title: nothing is drawn above their top edge
-            let saved = SaveDC(mem);
-            IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
-            let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
-            let n = pg.rows.len();
-            let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
-            for (i, row) in pg.rows.iter().enumerate() {
-                let y = p(ROWS_TOP + ROW_H * i as i32 - scroll);
-                let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
-                if r.bottom < 0 || r.top > ch {
-                    continue;
-                }
-                if let Row::Header(s) = row {
-                    text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
-                    continue;
-                }
-                // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
-                let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
-                // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
-                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
-                shape(mem, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
-                shape(mem, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
-                if first {
-                    shape(mem, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); // squares the bottom corners of the top half
-                }
-                if last {
-                    shape(mem, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0);
-                }
-                if !first {
-                    shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
-                }
-                if a.hover == Some(i) {
-                    shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
-                }
-                let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
-                match row {
-                    Row::Header(_) => {}
-                    Row::Menu(e) => {
-                        text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(e.on));
-                    }
-                    Row::Optional(_, title, on) => {
-                        text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(*on));
-                    }
-                    Row::Toggle { label, key, name, on_when, default } => {
-                        text(mem, body, label, inner, t.fg, DT_LEFT);
-                        switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)));
-                    }
-                    Row::Switch(label, value, _) => {
-                        let v = value();
-                        text(mem, body, label, inner, if v.is_some() { t.fg } else { t.dim }, DT_LEFT);
-                        switch(inner, r, v);
-                    }
-                    Row::Info(label, value) => {
-                        // the label keeps what it needs (up to half the row), the value gets the rest
-                        let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);
-                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
-                        text(mem, body, value, RECT { left: inner.left + lw + p(16), ..inner }, t.dim, DT_RIGHT);
-                    }
-                    Row::Cycle(label, value, op) => {
-                        text(mem, body, label, inner, if matches!(op, Op::Hidden) { t.accent } else { t.fg }, DT_LEFT);
-                        let chev = !matches!(op, Op::Nop | Op::Hidden) && (listed(*op) || !matches!(op, Op::Topology));
-                        let vr = RECT { right: inner.right - if chev { p(22) } else { 0 }, ..inner };
-                        let open = a.pick.as_ref().is_some_and(|pk| pk.row == i);
-                        text(mem, body, &value(), vr, if open { t.accent } else { t.dim }, DT_RIGHT);
-                        if chev {
-                            // a list opens (chevron down, up while open); other rows act on a click
-                            let g = if !listed(*op) { "\u{E76C}" } else if open { "\u{E70E}" } else { "\u{E70D}" };
-                            text(mem, icon_s, g, inner, if open { t.accent } else { t.dim }, DT_RIGHT);
-                        }
-                    }
-                    Row::Adapter(ad, open) => {
-                        let lit = ad.up && ad.internet != Some(false);
-                        let glyph = if ad.wifi { "\u{E701}" } else { "\u{E839}" };
-                        text(mem, icon, glyph, RECT { right: inner.left + p(22), ..inner }, if lit { t.accent } else { t.dim }, DT_CENTER);
-                        let tl = inner.left + p(34);
-                        let st = ad.status();
-                        let sw = text_width(mem, small, &st);
-                        let right = inner.right - p(22) - sw - p(18);
-                        text(mem, body, &ad.name, RECT { left: tl, top: r.top + p(7), right, bottom: r.top + p(29) }, t.fg, DT_LEFT);
-                        text(mem, small, &ad.summary(), RECT { left: tl, top: r.top + p(27), right, bottom: r.bottom - p(7) }, t.dim, DT_LEFT);
-                        let sr = RECT { right: inner.right - p(22), ..inner };
-                        text(mem, small, &st, sr, t.dim, DT_RIGHT);
-                        let dot = p(7);
-                        let (dx, cy) = (sr.right - sw - p(8) - dot, (r.top + r.bottom) / 2);
-                        let dc = match (ad.up, ad.internet) {
-                            (false, _) => t.off,
-                            (_, Some(true)) => winrust_common::style::GOOD,
-                            (_, Some(false)) => winrust_common::style::WARN,
-                            _ => t.accent,
-                        };
-                        shape(mem, RECT { left: dx, top: cy - dot / 2, right: dx + dot, bottom: cy - dot / 2 + dot }, dc, rd(dot));
-                        text(mem, icon_s, if *open { "\u{E70D}" } else { "\u{E76C}" }, inner, t.dim, DT_RIGHT);
-                    }
-                    Row::Wifi(nw, note) => {
-                        let busy = a.connecting.as_ref().is_some_and(|c| c.0 == nw.ssid);
-                        // signal: four rising bars, the lit ones in the text colour (accent when connected)
-                        let (bw, gap, bh) = (p(3), p(2), p(14));
-                        let (bx, by) = (inner.left + p(2), (r.top + r.bottom + bh) / 2);
-                        for k in 0..4 {
-                            let h = bh * (k + 1) / 4;
-                            let lit = (k as u32) < bars(nw.quality);
-                            let c = if !lit { t.off } else if nw.connected { t.accent } else { t.fg };
-                            let x = bx + k * (bw + gap);
-                            shape(mem, RECT { left: x, top: by - h, right: x + bw, bottom: by }, c, rd(2));
-                        }
-                        let tl = inner.left + p(34);
-                        text(mem, body, &nw.ssid, RECT { left: tl, top: r.top + p(7), right: inner.right - p(52), bottom: r.top + p(29) }, t.fg, DT_LEFT);
-                        let sub = if busy { t!("Подключение…", "Connecting…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…").into() } else { note.clone() };
-                        text(mem, small, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
-                        if nw.connected {
-                            text(mem, icon_s, "\u{E73E}", inner, t.accent, DT_RIGHT);
-                        } else if nw.sec.is_none_or(|s| s.needs_key()) && nw.profile.is_none() {
-                            text(mem, icon_s, "\u{E72E}", inner, t.dim, DT_RIGHT);
-                        }
-                    }
-                    Row::Item(label, value, cmd) => {
-                        let armed = a.armed.as_deref() == Some(label.as_str());
-                        let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
-                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
-                        let value = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下").to_string() } else { value.clone() };
-                        let ink = if armed { winrust_common::style::BAD } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
-                        text(mem, body, &value, RECT { left: inner.left + lw + p(16), right: inner.right - p(22), ..inner }, ink, DT_RIGHT);
-                        text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
-                    }
-                    Row::Arrange(k) => {
-                        // the whole picture is drawn in every slot, clipped to it: scrolling shows the right part of it
-                        let top = r.top - p(ROW_H * *k as i32);
-                        let bx = RECT { left: r.left + p(16), top: top + p(10), right: r.right - p(16), bottom: top + p(ROW_H * 4) - p(10) };
-                        let sv = SaveDC(mem);
-                        IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
-                        shape(mem, RECT { left: r.left, top, right: r.right, bottom: top + p(ROW_H * 4) }, t.card, 0);
-                        let map = arr_map(&a.layout, bx);
-                        let sel = display::selected_index();
-                        for (j, m) in a.layout.iter().enumerate() {
-                            let (x, y) = match &a.arr {
-                                Some(d) if d.idx == j => d.cur,
-                                _ => (m.x, m.y),
-                            };
-                            let (x0, y0) = map.dev(x, y);
-                            let (x1, y1) = map.dev(x + m.w, y + m.h);
-                            let mr = RECT { left: x0, top: y0, right: x1, bottom: y1 };
-                            let dragging = a.arr.as_ref().is_some_and(|d| d.idx == j);
-                            shape(mem, mr, if j == sel { t.accent } else { t.off }, rd(6));
-                            shape(mem, inset(mr, p(2)), if j == sel { mix(t.accent, t.bg, if dragging { 0.0 } else { 0.25 }) } else { mix(t.card, t.fg, 0.1) }, rd(5));
-                            text(mem, title, &(j + 1).to_string(), mr, if j == sel { rgb(255, 255, 255) } else { t.fg }, DT_CENTER);
-                            if m.primary {
-                                shape(mem, RECT { left: x0 + (x1 - x0) / 2 - p(14), top: y1 - p(10), right: x0 + (x1 - x0) / 2 + p(14), bottom: y1 - p(6) }, if j == sel { rgb(255, 255, 255) } else { t.dim }, rd(4));
-                            }
-                        }
-                        RestoreDC(mem, sv);
-                    }
-                    Row::Slider(label, src) => {
-                        text(mem, body, label, inner, t.fg, DT_LEFT);
-                        let (l, rt) = track(cw, a.dpi);
-                        let v = audio::volume(*src);
-                        let (cy, h) = ((r.top + r.bottom) / 2, p(4));
-                        shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
-                        let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
-                        shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
-                        if v.is_some() {
-                            shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
-                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
-                        }
-                        let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
-                        text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
-                    }
-                }
-            }
-            RestoreDC(mem, saved);
-            // the floating bar at the bottom: a display change to confirm, a prompt, or a Wi-Fi message
-            let (r, e) = bar(cw, ch, a.dpi);
-            let rad = rd(14) * 2;
-            if a.pending > 0 {
-                shape(mem, r, t.accent, rad);
-                let msg = tf!("Оставить этот режим? Enter: оставить, Esc или {} с: вернуть", "Keep this mode? Enter keeps it, Esc or {} s goes back", ja: "このモードを維持しますか? Enter で維持、Esc または {} 秒後に元に戻ります", pt: "Manter este modo? Enter mantém, Esc ou {} s volta ao anterior", zh: "保留此模式？按 Enter 保留，按 Esc 或 {} s 后还原", es: "¿Mantener este modo? Enter lo mantiene; Esc o {} s lo revierten", de: "Diesen Modus beibehalten? Enter behält ihn, Esc oder {} s kehrt zurück", fr: "Conserver ce mode ? Entrée pour le garder, Échap ou {} s pour revenir en arrière", tr: "Bu mod kalsın mı? Enter ile onayla; Esc veya {} sn sonra geri döner", tw: "要保留此模式嗎？按 Enter 保留，按 Esc 或等待 {} 秒後還原", a.pending);
-                text(mem, body, &msg, RECT { left: r.left + p(18), right: r.right - p(18), ..r }, rgb(255, 255, 255), DT_LEFT);
-            } else if let Some(pr) = &a.prompt {
-                shape(mem, r, t.sep, rad);
-                shape(mem, inset(r, 1), t.card, rad);
-                shape(mem, inset(e, -p(2)), t.accent, rd(8) * 2);
-                shape(mem, e, t.bg, rd(6) * 2);
-                let ask = match pr {
-                    Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）", es: "Nombre de red del punto de acceso (hasta 32 bytes)", de: "Netzwerkname des Hotspots (bis zu 32 Byte)", fr: "Nom du réseau du point d’accès (32 octets maximum)", tr: "Erişim noktası ağ adı (en fazla 32 bayt)", tw: "熱點網路名稱（最多 32 位元組）").into(),
-                    Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）", es: "Nueva contraseña del punto de acceso (8–63 caracteres ASCII)", de: "Neues Hotspot-Kennwort (8–63 ASCII-Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères ASCII)", tr: "Yeni erişim noktası parolası (8-63 ASCII karakter)", tw: "新熱點密碼（8–63 個 ASCII 字元）").into(),
-                    Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱").into(),
-                    Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）", es: "Proxy: host:puerto (vacío: quitar)", de: "Proxy: Host:Port (leer: entfernen)", fr: "Proxy : hôte :port (vide : supprimer)", tr: "Proxy: sunucu:port (boş bırak: kaldır)", tw: "Proxy：主機:連接埠（留空：移除）").into(),
-                    Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）", es: "Dirección del script PAC (vacío: quitar)", de: "Adresse des PAC-Skripts (leer: entfernen)", fr: "Adresse du script PAC (vide : supprimer)", tr: "PAC betiği adresi (boş bırak: kaldır)", tw: "PAC 指令碼位址（留空：移除）").into(),
-                    Prompt::EapUser(n) => tf!("Имя пользователя для «{}» (домен\\имя)", "User name for \"{}\" (domain\\name)", ja: "「{}」のユーザー名 (ドメイン\\名前)", pt: "Nome de usuário para \"{}\" (domínio\\nome)", zh: "“{}”的用户名（域\\用户名）", es: "Nombre de usuario para «{}» (dominio\\nombre)", de: "Benutzername für „{}“ (Domäne\\Name)", fr: "Nom d’utilisateur pour « {} » (domain\\name)", tr: "\"{}\" için kullanıcı adı (etki alanı\\ad)", tw: "「{}」的使用者名稱（網域\\名稱）", n.ssid),
-                    Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
-                    Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", es: "Contraseña para «{}» (vacía: red abierta)", de: "Kennwort für „{}“ (leer: offen)", fr: "Mot de passe pour « {} » (vide : réseau ouvert)", tr: "\"{}\" için parola (boş bırak: açık ağ)", tw: "「{}」的密碼（留空：開放式網路）", n.ssid),
-                    Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
-                };
-                let label = a.msg.clone().unwrap_or(ask);
-                text(mem, body, &label, RECT { left: r.left + p(18), right: e.left - p(14), ..r }, if a.msg.is_some() { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
-            } else if let Some(m) = &a.msg {
-                shape(mem, r, t.sep, rad);
-                shape(mem, inset(r, 1), t.card, rad);
-                let dot = p(8);
-                let cy = (r.top + r.bottom) / 2;
-                shape(mem, RECT { left: r.left + p(18), top: cy - dot / 2, right: r.left + p(18) + dot, bottom: cy + dot / 2 }, if a.connecting.is_some() { t.accent } else { t.dim }, rd(dot));
-                text(mem, body, m, RECT { left: r.left + p(36), right: r.right - p(18), ..r }, t.fg, DT_LEFT);
-            }
-            // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
-            if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
-                let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
-                let k = k * k * (3.0 - 2.0 * k);
-                let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
-                let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
-                let rad = rd(12) * 2;
-                let light = winrust_common::style::style().light();
-                shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
-                shape(mem, r, t.sep, rad);
-                shape(mem, inset(r, 1), t.card, rad);
-                let saved = SaveDC(mem);
-                IntersectClipRect(mem, r.left, r.top + p(2), r.right, r.bottom - p(2));
-                let off = if down { 0 } else { r.top - pr.top }; // unfolding upward: the items ride with the top edge
-                for j in 0..n {
-                    let idx = pk.top + j;
-                    let ir = RECT { left: pr.left + p(6), top: pr.top + off + p(6 + PICK_ROW * j as i32), right: pr.right - p(6), bottom: pr.top + off + p(6 + PICK_ROW * (j as i32 + 1)) };
-                    let ink = |c: u32| mix(t.card, c, k);
-                    if pk.hover == Some(idx) {
-                        shape(mem, ir, ink(t.hover), rd(8) * 2);
-                    }
-                    let sel = pk.cur == Some(idx);
-                    text(mem, body, &pk.items[idx], RECT { left: ir.left + p(12), right: ir.right - p(36), ..ir }, ink(if sel { t.accent } else { t.fg }), DT_LEFT);
-                    if sel {
-                        text(mem, icon_s, "\u{E73E}", RECT { right: ir.right - p(12), ..ir }, ink(t.accent), DT_RIGHT);
-                    }
-                }
-                // a thin scroll thumb when not everything fits
-                let total = pk.items.len();
-                if total > n {
-                    let (th, tt) = (r.bottom - r.top - p(16), r.top + p(8));
-                    let (a0, a1) = (tt + th * pk.top as i32 / total as i32, tt + th * (pk.top + n) as i32 / total as i32);
-                    shape(mem, RECT { left: r.right - p(6), top: a0, right: r.right - p(3), bottom: a1 }, mix(t.card, t.dim, 0.6 * k), rd(3) * 2);
-                }
-                RestoreDC(mem, saved);
-            }
-        });
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
-        EndPaint(hwnd, &ps);
-    }
-}
-
-enum Act {
-    Menu(String, bool),
-    Page(usize),
-    Flip(&'static str, &'static str, u32),
-    Do(Op),
-    Pick(Op, usize), // open the list of values of the row at this index
-    Volume(f32, audio::Src),
-    Cmd(Cmd),
-    Arr(i32, i32),
-    Wifi(wifi::Net),
-    Adapter(String),
-}
-
-/// The row under client y (device px), None above the rows or past the last one.
-fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
-    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-    if y < p(ROWS_TOP - 8) {
-        return None;
-    }
-    let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
-}
-
-fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
-    APP.with_borrow(|a| {
-        let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
-        if x < p(SIDE) {
-            return row_at(y, p(NAV_TOP), p(NAV_H), a.pages.len()).map(Act::Page);
-        }
-        let rows = &a.pages.get(a.page)?.rows;
-        match rows.get(row_at_scrolled(a, y)?)? {
-            Row::Cycle(_, _, op) if listed(*op) => Some(Act::Pick(*op, row_at_scrolled(a, y)?)),
-            Row::Cycle(_, _, op) => Some(Act::Do(*op)),
-            Row::Slider(_, src) => {
-                let (l, r) = track(cw, a.dpi);
-                (x >= l - p(12) && x <= r + p(12)).then(|| Act::Volume(slider_value(x, l, r), *src))
-            }
-            Row::Item(_, _, cmd) => Some(Act::Cmd(cmd.clone())),
-            Row::Arrange(_) => Some(Act::Arr(x, y)),
-            Row::Toggle {
-                key,
-                name,
-                on_when,
-                default,
-                ..
-            } => {
-                let on = is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default);
-                Some(Act::Flip(
-                    key,
-                    name,
-                    if on { 1 - on_when } else { *on_when },
-                ))
-            }
-            Row::Wifi(n, _) => Some(Act::Wifi(n.clone())),
-            Row::Menu(e) => Some(Act::Menu(e.clsid.clone(), !e.on)),
-            Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
-            Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
-            Row::Switch(_, _, op) => Some(Act::Do(*op)),
-            Row::Info(..) | Row::Header(_) => None,
-        }
-    })
-}
-
-/// Ends the confirmation of a display change: `keep` saves the mode, otherwise the saved one comes back.
+// __PART2__
 unsafe fn finish_confirm(hwnd: HWND, keep: bool) {
     unsafe {
         KillTimer(hwnd, 1);
@@ -1845,7 +1328,6 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         _ => {}
     }
 }
-
 static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the bottom bar
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
@@ -1881,45 +1363,49 @@ fn note(s: String) {
 /// Reads the rows of the page on screen again (not while a list is open or something is being dragged). The rows are read
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 unsafe fn refresh_page(hwnd: HWND) {
-    unsafe {
-        let (page, busy, mut apps) = APP.with_borrow_mut(|a| {
-            (
-                a.page,
-                a.pick.is_some() || a.drag.is_some() || a.arr.is_some(),
-                a.apps.take(),
-            )
-        });
-        let (rows, layout) = if busy {
-            (None, None)
-        } else {
-            (dynamic(page, &mut apps), (page == 0).then(display::layout))
-        };
-        APP.with_borrow_mut(|a| {
-            a.apps = apps;
-            if let Some(l) = layout {
-                a.layout = l;
+    let (page, busy, mut apps, journal) = APP.with_borrow_mut(|a| {
+        if a.journal.is_none() {
+            a.journal = Journal::open_default().ok(); // retried whenever a page refreshes
+        }
+        (
+            a.page,
+            a.pick.is_some() || a.drag.is_some() || a.arr.is_some(),
+            a.apps.take(),
+            a.journal.take(),
+        )
+    });
+    let (rows, layout) = if busy {
+        (None, None)
+    } else {
+        (
+            dynamic(page, &mut apps, journal.as_ref()),
+            (page == 0).then(display::layout),
+        )
+    };
+    APP.with_borrow_mut(|a| {
+        a.journal = journal;
+        a.apps = apps;
+        if let Some(l) = layout {
+            a.layout = l;
+        }
+        if let Some(rows) = rows {
+            if let Some(p) = a.pages.get_mut(page) {
+                p.rows = rows;
             }
-            if let Some(rows) = rows {
-                if let Some(p) = a.pages.get_mut(page) {
-                    p.rows = rows;
-                }
-                a.hover = a
-                    .hover
-                    .filter(|&i| a.pages.get(a.page).is_some_and(|p| i < p.rows.len()));
-            }
-        });
-        clamp_scroll(hwnd, 0);
-        InvalidateRect(hwnd, null(), 0);
-    }
+            a.list
+                .set_count(a.pages.get(page).map_or(0, |p| p.rows.len()));
+        }
+    });
+    invalidate(hwnd);
 }
 
 /// Opens page `i` (the pages that change by themselves are read fresh).
 unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
-        close_prompt(hwnd);
         APP.with_borrow_mut(|a| {
+            a.close_prompt();
             (a.pick, a.armed) = (None, None);
-            (a.page, a.scroll, a.hover) = (i, 0, None);
+            a.page = i;
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
@@ -2040,144 +1526,17 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
     }
 }
 
-/// Scrolls the rows by `by` logical px, keeping them inside their range (also after a resize).
-unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
-    unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        APP.with_borrow_mut(|a| {
-            let n = a.pages.get(a.page).map_or(0, |p| p.rows.len());
-            a.scroll = (a.scroll + by).clamp(0, max_scroll(n, rc.bottom * 96 / a.dpi.max(1)));
-        });
-    }
-}
-
-/// The floating bar at the bottom of the content column and, inside it, the text field of a prompt (device px).
-fn bar(cw: i32, ch: i32, dpi: i32) -> (RECT, RECT) {
-    let p = |v: i32| v * dpi / 96;
-    let (cl, cr) = col(cw, dpi);
-    let w = (cr - cl).min(p(620));
-    let l = cl + (cr - cl - w) / 2;
-    let r = RECT {
-        left: l,
-        top: ch - p(78),
-        right: l + w,
-        bottom: ch - p(24),
-    };
-    let e = RECT {
-        left: r.left + w * 11 / 20,
-        top: r.top + p(12),
-        right: r.right - p(12),
-        bottom: r.bottom - p(12),
-    };
-    (r, e)
-}
-
-const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
-const EM_LIMITTEXT: u32 = 0xC5;
-const EM_SETSEL: u32 = 0xB1;
-const EM_SETMARGINS: u32 = 0xD3;
-static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-/// The field's own procedure, which keeps Enter and Esc (a single-line edit only beeps at them) for the window.
-unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_KEYDOWN if wp == VK_RETURN as usize || wp == VK_ESCAPE as usize => {
-                PostMessageW(GetParent(h), WM_EDIT_KEY, wp, 0); // posted: the field is destroyed there
-                0
-            }
-            WM_CHAR if wp == 13 || wp == 27 => 0,
-            _ => CallWindowProcW(
-                std::mem::transmute::<isize, WNDPROC>(
-                    EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                h,
-                msg,
-                wp,
-                lp,
-            ),
-        }
-    }
-}
-
-unsafe fn close_prompt(hwnd: HWND) {
-    unsafe {
-        let ed = APP.with_borrow_mut(|a| {
-            a.prompt = None;
-            std::mem::take(&mut a.edit)
-        });
-        if ed != 0 {
-            SetWindowTextW(ed as HWND, wide("").as_ptr());
-            DestroyWindow(ed as HWND);
-            SetFocus(hwnd);
-        }
-    }
-}
-
-/// Shows the prompt with an empty text field (hidden characters for a password).
+/// Shows the prompt with an empty text field (the field hides the characters of a password).
 unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
-    unsafe {
-        close_prompt(hwnd);
-        let key = matches!(pr, Prompt::Key(..) | Prompt::EapPass(..) | Prompt::HotPass);
-        let limit = match pr {
-            Prompt::Ssid => 32,
-            Prompt::Proxy(_) => 300,
-            Prompt::EapUser(_) => 64,
-            Prompt::HotName => 32,
-            Prompt::HotPass => 63,
-            _ => 128,
-        };
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-        let (dpi, font) = APP.with_borrow(|a| (a.dpi, a.fonts[0]));
-        let (_, e) = bar(rc.right, rc.bottom, dpi);
-        let style = WS_CHILD
-            | WS_VISIBLE
-            | ES_AUTOHSCROLL as u32
-            | if key { ES_PASSWORD as u32 } else { 0 };
-        let ed = CreateWindowExW(
-            0,
-            wide("EDIT").as_ptr(),
-            null(),
-            style,
-            e.left,
-            e.top,
-            e.right - e.left,
-            e.bottom - e.top,
-            hwnd,
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if ed.is_null() {
-            return;
-        }
-        SendMessageW(ed, WM_SETFONT, font as usize, 0);
-        SendMessageW(ed, EM_LIMITTEXT, limit, 0);
-        SendMessageW(ed, EM_SETMARGINS, 3, (6 * dpi / 96 * 0x10001) as isize); // left and right
-        EDIT_PROC.store(
-            SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        SetFocus(ed);
-        APP.with_borrow_mut(|a| (a.prompt, a.edit, a.msg) = (Some(pr), ed as isize, None));
-        InvalidateRect(hwnd, null(), 0);
-    }
+    APP.with_borrow_mut(|a| {
+        a.prompt = Some(pr);
+        a.edit.set_text("");
+        a.edit.clear_selection();
+        a.msg = None;
+    });
+    invalidate(hwnd);
 }
 
-/// The field's text; the buffer it passed through is wiped (it may be a password).
-unsafe fn edit_text(ed: isize) -> String {
-    unsafe {
-        let mut buf = vec![0u16; 320];
-        let n = GetWindowTextW(ed as HWND, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
-        let s = String::from_utf16_lossy(&buf[..n]);
-        buf.fill(0);
-        s
-    }
-}
-
-/// A connection was started: the bottom bar says so until its result comes (or 30 s pass).
 unsafe fn start_wait(hwnd: HWND, ssid: String, profile: String, new: bool) {
     unsafe {
         APP.with_borrow_mut(|a| {
@@ -2193,7 +1552,7 @@ unsafe fn add_network(hwnd: HWND, n: &wifi::Net, sec: wifi::Sec, key: &str, hidd
     unsafe {
         match wifi::add_and_connect(&n.ssid, &n.raw, sec, key, hidden, Some(&n.iface)) {
             Ok(p) => {
-                close_prompt(hwnd);
+                APP.with_borrow_mut(|a| a.close_prompt());
                 start_wait(hwnd, n.ssid.clone(), p, true);
                 true
             }
@@ -2208,8 +1567,7 @@ unsafe fn add_network(hwnd: HWND, n: &wifi::Net, sec: wifi::Sec, key: &str, hidd
 /// Enter in the prompt: the hidden network's name leads to its password; a password saves the network and connects.
 unsafe fn submit_prompt(hwnd: HWND) {
     unsafe {
-        let ed = APP.with_borrow(|a| a.edit);
-        let mut s = edit_text(ed);
+        let mut s = APP.with_borrow(|a| a.edit.text());
         match APP.with_borrow_mut(|a| a.prompt.take()) {
             Some(Prompt::Ssid) if s.trim().is_empty() || s.len() > 32 => {
                 APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::Ssid), Some(t!("Имя сети: от 1 до 32 байт", "Network name: 1 to 32 bytes", ja: "ネットワーク名: 1 ～ 32 バイト", pt: "Nome da rede: de 1 a 32 bytes", zh: "网络名称：1 到 32 字节", es: "Nombre de red: de 1 a 32 bytes", de: "Netzwerkname: 1 bis 32 Byte", fr: "Nom du réseau : 1 à 32 octets", tr: "Ağ adı: 1-32 bayt", tw: "網路名稱：1 至 32 位元組").into())));
@@ -2217,62 +1575,69 @@ unsafe fn submit_prompt(hwnd: HWND) {
             Some(Prompt::Ssid) => {
                 let n = wifi::Net { raw: s.as_bytes().to_vec(), ssid: s.clone(), quality: 0, connected: false, profile: None, sec: Some(wifi::Sec::Wpa2 { tkip: false }), eap: None, iface: std::mem::zeroed() };
                 open_prompt(hwnd, Prompt::Key(n, true));
+
             }
             Some(Prompt::Proxy(pac)) => {
                 let v = s.trim().to_string();
                 if if pac { ext::valid_pac(&v) } else { ext::valid_proxy(&v) } {
                     ext::set_proxy(pac, &v);
-                    close_prompt(hwnd);
+                    APP.with_borrow_mut(|a| a.close_prompt());
                     refresh_page(hwnd);
                 } else {
                     APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::Proxy(pac)), Some(t!("Неверный адрес", "Not a valid address", ja: "無効なアドレスです", pt: "Endereço inválido", zh: "地址无效", es: "No es una dirección válida", de: "Keine gültige Adresse", fr: "Adresse non valide", tr: "Geçerli bir adres değil", tw: "位址無效").into())));
                 }
             }
             Some(Prompt::HotName) if !hotspot::valid_ssid(&s) => {
-                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotName), Some(t!("Имя сети: от 1 до 32 байт", "Network name: 1 to 32 bytes", ja: "ネットワーク名: 1 ～ 32 バイト", pt: "Nome da rede: de 1 a 32 bytes", zh: "网络名称：1 到 32 字节", es: "Nombre de red: de 1 a 32 bytes", de: "Netzwerkname: 1 bis 32 Byte", fr: "Nom du réseau : 1 à 32 octets", tr: "Ağ adı: 1-32 bayt", tw: "網路名稱：1 至 32 位元組").into())));
+                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotName), Some(t!("Имя сети: от 1 до 32 байт", "Network name: 1 to 32 bytes", ja: "ネットワーク名: 1 ～ 32 バイト", pt: "Nome da rede: de 1 a 32 bytes", zh: "网络名称：1 到 32 字节", es: "Nombre de red: de 1 a 32 bytes", de: "Netzwerkname: 1 bis 32 Byte", fr: "Nom du réseau : 1 à 32 octets", tr: "Ağ adı: 1-32 bayt", tw: "網路名稱：1 至 32 位元組").into())));
             }
             Some(Prompt::HotPass) if !hotspot::valid_pass(&s) => {
-                APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::HotPass), Some(t!("Пароль: от 8 до 63 символов латиницей", "Password: 8 to 63 ASCII characters", ja: "パスワード: ASCII 8 ～ 63 文字", pt: "Senha: de 8 a 63 caracteres ASCII", zh: "密码：8 到 63 个 ASCII 字符", es: "Contraseña: de 8 a 63 caracteres ASCII", de: "Kennwort: 8 bis 63 ASCII-Zeichen", fr: "Mot de passe : 8 à 63 caractères ASCII", tr: "Parola: 8-63 ASCII karakter", tw: "密碼：8 至 63 個 ASCII 字元").into())));
-                SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                APP.with_borrow_mut(|a| {
+                    (a.prompt, a.msg) = (Some(Prompt::HotPass), Some(t!("Пароль: от 8 до 63 символов латиницей", "Password: 8 to 63 ASCII characters", ja: "パスワード: ASCII 8 ～ 63 文字", pt: "Senha: de 8 a 63 caracteres ASCII", zh: "密码：8 到 63 个 ASCII 字符", es: "Contraseña: de 8 a 63 caracteres ASCII", de: "Kennwort: 8 bis 63 ASCII-Zeichen", fr: "Mot de passe : 8 à 63 caractères ASCII", tr: "Parola: 8-63 ASCII karakter", tw: "密碼：8 至 63 個 ASCII 字元").into()));
+                    a.edit.select_all();
+                });
             }
             Some(Prompt::HotName) => {
-                close_prompt(hwnd);
+                APP.with_borrow_mut(|a| a.close_prompt());
                 hotspot::configure(Some(s.trim().to_string()), None, ping);
             }
             Some(Prompt::HotPass) => {
-                close_prompt(hwnd);
+                APP.with_borrow_mut(|a| a.close_prompt());
                 hotspot::configure(None, Some(s.clone()), ping);
             }
             Some(Prompt::EapUser(n)) if s.trim().is_empty() => APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapUser(n)), Some(t!("Введите имя пользователя", "Enter the user name", ja: "ユーザー名を入力してください", pt: "Digite o nome de usuário", zh: "输入用户名", es: "Escribe el nombre de usuario", de: "Benutzernamen eingeben", fr: "Saisissez le nom d’utilisateur", tr: "Kullanıcı adını gir", tw: "請輸入使用者名稱").into()))),
             Some(Prompt::EapUser(n)) => open_prompt(hwnd, Prompt::EapPass(n, s.trim().to_string())),
             Some(Prompt::EapPass(n, user)) => match wifi::add_eap_and_connect(&n.ssid, &n.raw, n.eap.unwrap_or("WPA2"), &user, &s, false, Some(&n.iface)) {
                 Ok(profile) => {
-                    close_prompt(hwnd);
+                    APP.with_borrow_mut(|a| a.close_prompt());
                     start_wait(hwnd, n.ssid.clone(), profile, true);
                 }
                 Err(e) => {
-                    APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(Prompt::EapPass(n, user)), Some(e)));
-                    SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                    APP.with_borrow_mut(|a| {
+                        (a.prompt, a.msg) = (Some(Prompt::EapPass(n, user)), Some(e));
+                        a.edit.select_all();
+                    });
                 }
             },
             Some(Prompt::Key(n, hidden)) => {
                 let sec = if hidden && s.is_empty() { wifi::Sec::Open } else { n.sec.unwrap_or(wifi::Sec::Wpa2 { tkip: false }) };
                 if !add_network(hwnd, &n, sec, &s, hidden) {
-                    APP.with_borrow_mut(|a| a.prompt = Some(Prompt::Key(n, hidden)));
-                    SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+                    APP.with_borrow_mut(|a| {
+                        a.prompt = Some(Prompt::Key(n, hidden));
+                        a.edit.select_all();
+                    });
                 }
             }
             None => {}
         }
         s.as_bytes_mut().fill(0);
-        InvalidateRect(hwnd, null(), 0);
+        invalidate(hwnd);
     }
 }
 
 /// A click on a Wi-Fi network.
 unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
     unsafe {
-        close_prompt(hwnd);
+        APP.with_borrow_mut(|a| a.close_prompt());
         match (&n.profile, n.sec) {
             _ if n.connected => APP.with_borrow_mut(|a| a.msg = Some(t!("Отключить или забыть: правая кнопка мыши", "Disconnect or forget: right click", ja: "切断または削除: 右クリック", pt: "Desconectar ou esquecer: botão direito", zh: "断开或忘记：右键", es: "Desconectar u olvidar: clic derecho", de: "Trennen oder entfernen: Rechtsklick", fr: "Déconnecter ou oublier : clic droit", tr: "Bağlantıyı kesmek veya unutmak için sağ tıkla", tw: "中斷連線或忘記網路：按右鍵").into())),
             (Some(p), _) => {
@@ -2289,19 +1654,9 @@ unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
     }
 }
 
-/// Right click on a saved network: disconnect / connect, forget.
-unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
+/// Right click on a saved network (the hit was found in the state): disconnect / connect, forget.
+unsafe fn wifi_menu_pick(hwnd: HWND, n: wifi::Net, x: i32, y: i32) {
     unsafe {
-        let hit = APP.with_borrow(|a| {
-            (x >= a.dpi * SIDE / 96)
-                .then(|| row_at_scrolled(a, y))
-                .flatten()
-                .and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
-                    Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
-                    _ => None,
-                })
-        });
-        let Some(n) = hit else { return };
         let Some(profile) = n.profile.clone() else {
             return;
         };
@@ -2346,444 +1701,158 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
             2 => drop(wifi::forget(&profile)),
             _ => return,
         }
-        SetTimer(hwnd, 2, 1500, None);
-        InvalidateRect(hwnd, null(), 0);
+        set_timer(hwnd, 2, 1500);
+        invalidate(hwnd);
     }
 }
 
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// A dragged display was let go: flush it against the nearest edge of another display (Windows refuses gaps and
+/// overlaps), or, if it never moved, a click just picks the display the rows below act on.
+unsafe fn drop_arr(hwnd: HWND, d: ArrDrag, mons: Vec<display::Mon>) {
     unsafe {
-        if msg == winrust_common::style::msg() {
-            winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
-            frame(hwnd);
-            InvalidateRect(hwnd, null(), 0);
-            return 0;
-        }
-        match msg {
-            WM_PAINT => {
-                paint(hwnd);
-                0
+        let m = mons[d.idx];
+        if d.moved {
+            let others: Vec<_> = mons
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != d.idx)
+                .map(|(_, m)| *m)
+                .collect();
+            let (x, y) = display::snap(d.cur.0, d.cur.1, m.w, m.h, &others);
+            if (x, y) != (m.x, m.y) && !display::move_monitor(d.idx, x, y) {
+                APP.with_borrow_mut(|a| a.msg = Some(t!("Windows не приняла такое расположение", "Windows did not accept that arrangement", ja: "Windows がその配置を受け付けませんでした", pt: "O Windows não aceitou essa disposição", zh: "Windows 未接受该排列", es: "Windows no aceptó esa disposición", de: "Windows hat diese Anordnung nicht akzeptiert", fr: "Windows n’a pas accepté cette disposition", tr: "Windows bu ekran düzenini kabul etmedi", tw: "Windows 未接受該排列").into()));
             }
-            WM_ERASEBKGND => 1,
-            WM_SIZE | WM_SETTINGCHANGE => {
-                clamp_scroll(hwnd, 0);
-                let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
-                if ed != 0 {
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    let (_, e) = bar(rc.right, rc.bottom, dpi);
-                    MoveWindow(
-                        ed as HWND,
-                        e.left,
-                        e.top,
-                        e.right - e.left,
-                        e.bottom - e.top,
-                        1,
+        } else {
+            display::select_monitor(d.idx);
+        }
+        refresh_page(hwnd);
+        invalidate(hwnd);
+    }
+}
+
+/// A row was clicked (or activated with the keyboard): the same table the old click() had.
+unsafe fn row_act(hwnd: HWND, i: usize) {
+    unsafe {
+        let act = APP.with_borrow(|a| {
+            let row = a.pages.get(a.page)?.rows.get(i)?;
+            Some(match row {
+                Row::Cycle(_, _, op) if listed(*op) => Act2::Pick(*op),
+                Row::Cycle(_, _, op) => Act2::Do(*op),
+                Row::Slider(..) | Row::Arrange(_) => return None, // they act on the press (see mouse)
+                Row::Item(_, _, cmd) => Act2::Cmd(cmd.clone()),
+                Row::Toggle {
+                    key,
+                    name,
+                    on_when,
+                    default,
+                    ..
+                } => {
+                    let on = is_on(
+                        wapi::reg_get_dword(RegRoot::Hkcu, key, name).ok().flatten(),
+                        *on_when,
+                        *default,
                     );
+                    Act2::Flip(key, name, if on { 1 - on_when } else { *on_when })
                 }
-                InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
-                0
+                Row::Wifi(n, _) => Act2::Wifi(n.clone()),
+                Row::Menu(e) => Act2::Menu(e.clsid.clone(), !e.on),
+                Row::Optional(id, ..) => Act2::Cmd(Cmd::PickUpdate(id.clone())),
+                Row::Adapter(ad, _) => Act2::Adapter(ad.name.clone()),
+                Row::Switch(_, _, op) => Act2::Do(*op),
+                Row::Tweak(_, spec) => Act2::Tweak(spec),
+                Row::Info(..) | Row::Header(_) => return None,
+            })
+        });
+        let Some(act) = act else { return };
+        match act {
+            Act2::Do(Op::Radio) => {
+                wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
+                set_timer(hwnd, 2, 1500);
             }
-            WM_CTLCOLOREDIT => {
-                let t = theme();
-                SetTextColor(wp as HDC, t.fg);
-                SetBkColor(wp as HDC, t.bg);
-                let b = CreateSolidBrush(t.bg);
-                let old = APP.with_borrow_mut(|a| std::mem::replace(&mut a.brush, b as isize));
-                if old != 0 {
-                    DeleteObject(old as _);
-                }
-                b as LRESULT
+            Act2::Do(Op::Hidden) => open_prompt(hwnd, Prompt::Ssid),
+            Act2::Do(op) => display_or_mute(hwnd, op),
+            Act2::Pick(op) => open_pick(hwnd, op, i),
+            Act2::Cmd(cmd) => {
+                let label = APP.with_borrow(|a| {
+                    a.pages.get(a.page)?.rows.get(i).and_then(|r| match r {
+                        Row::Item(l, ..) => Some(l.clone()),
+                        _ => None,
+                    })
+                });
+                run_cmd(hwnd, &label.unwrap_or_default(), cmd);
             }
-            WM_EDIT_KEY => {
-                if wp == VK_RETURN as usize {
-                    submit_prompt(hwnd);
+            Act2::Flip(key, name, v) => {
+                if wapi::reg_set_dword(RegRoot::Hkcu, key, name, v).is_ok() {
+                    if key == PERSONALIZE {
+                        sys::announce_theme();
+                    } else if key == ext::INET {
+                        ext::proxy_changed();
+                    }
                 } else {
-                    close_prompt(hwnd);
-                    APP.with_borrow_mut(|a| a.msg = None);
-                    InvalidateRect(hwnd, null(), 0);
+                    APP.with_borrow_mut(|a| a.msg = Some(t!("Не удалось записать значение в реестр", "Could not write the registry value", ja: "レジストリ値を書き込めませんでした", pt: "Não foi possível gravar o valor no registro", zh: "无法写入注册表值", es: "No se pudo escribir el valor del registro", de: "Der Registrierungswert ließ sich nicht schreiben", fr: "Impossible d’écrire la valeur du registre", tr: "Kayıt defteri değeri yazılamadı", tw: "無法寫入登錄值", ko: "레지스트리 값을 쓰지 못했습니다").into()));
                 }
-                0
             }
-            wifi::WM_WIFI => {
-                if wp as i32 == wlan_notification_acm_connection_complete && lp != 0 {
-                    let (reason, profile) = *Box::from_raw(lp as *mut (u32, String));
-                    // only the connection this window started: Windows also reports its own automatic ones
-                    if let Some((ssid, prof, new)) =
-                        APP.with_borrow_mut(|a| a.connecting.take_if(|c| c.1 == profile))
-                    {
-                        KillTimer(hwnd, 3);
-                        let m = (reason != 0).then(|| {
-                            if new {
-                                wifi::forget(&prof); // a wrong password is not kept: the next click asks again
-                            }
-                            tf!("Не удалось подключиться к «{}»: {}", "Could not connect to \"{}\": {}", ja: "「{}」に接続できませんでした: {}", pt: "Não foi possível conectar a \"{}\": {}", zh: "无法连接到“{}”：{}", es: "No se pudo conectar a «{}»: {}", de: "Verbindung mit „{}“ nicht möglich: {}", fr: "Impossible de se connecter à « {} » : {}", tr: "\"{}\" ağına bağlanılamadı: {}", tw: "無法連線至「{}」：{}", ssid, wifi::reason_text(reason))
-                        });
-                        APP.with_borrow_mut(|a| a.msg = m);
-                    }
-                }
-                if APP.with_borrow(|a| a.page == NET_PAGE) {
-                    refresh_page(hwnd);
-                }
-                0
-            }
-            WM_NOTE => {
-                let m = *Box::from_raw(lp as *mut String);
-                APP.with_borrow_mut(|a| a.msg = Some(m));
+            Act2::Menu(clsid, on) => {
+                menu::set(&clsid, on);
                 refresh_page(hwnd);
-                0
             }
-            WM_REFRESH => {
-                if let Some(m) = bt::take_note() {
-                    APP.with_borrow_mut(|a| a.msg = Some(m));
-                }
-                refresh_page(hwnd);
-                0
-            }
-            WM_TIMER if wp == 3 => {
-                KillTimer(hwnd, 3);
-                if let Some((ssid, ..)) = APP.with_borrow_mut(|a| a.connecting.take()) {
-                    APP.with_borrow_mut(|a| a.msg = Some(tf!("«{}» не ответила за 30 с", "\"{}\" did not answer in 30 s", ja: "「{}」が 30 秒以内に応答しませんでした", pt: "\"{}\" não respondeu em 30 s", zh: "“{}”在 30 s 内未响应", es: "«{}» no respondió en 30 s", de: "„{}“ hat nicht innerhalb von 30 s geantwortet", fr: "« {} » n’a pas répondu en 30 s", tr: "\"{}\" 30 saniyede yanıt vermedi", tw: "「{}」在 30 秒內未回應", ssid)));
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_TIMER if wp == 4 => {
-                if APP.with_borrow(|a| {
-                    a.pick
-                        .as_ref()
-                        .is_none_or(|pk| pk.t0.elapsed().as_millis() > 220)
-                }) {
-                    KillTimer(hwnd, 4);
-                }
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_MOUSEWHEEL if APP.with_borrow(|a| a.pick.is_some()) => {
-                // the wheel scrolls an open list instead of the page
-                let up = (wp >> 16) as i16 > 0;
-                APP.with_borrow_mut(|a| {
-                    if let Some(pk) = a.pick.as_mut() {
-                        let max = pk.items.len().saturating_sub(PICK_MAX);
-                        pk.top = if up {
-                            pk.top.saturating_sub(1)
-                        } else {
-                            (pk.top + 1).min(max)
-                        };
-                    }
-                });
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_MOUSEWHEEL => {
-                clamp_scroll(hwnd, -((wp >> 16) as i16 as i32) / 120 * ROW_H);
-                InvalidateRect(hwnd, null(), 0);
-                0
-            }
-            WM_TIMER if wp == 2 => {
-                let (page, n) = APP.with_borrow_mut(|a| {
-                    a.ticks += 1;
-                    (a.page, a.ticks)
-                });
-                if page == NET_PAGE && n % 8 == 0 {
-                    wifi::scan(); // about every 30 s; the result arrives as an event
-                }
-                if page == BT_PAGE {
-                    bt::refresh(ping);
-                }
-                if page != APPS_PAGE {
-                    refresh_page(hwnd); // the pages whose values change by themselves
-                }
-                SetTimer(hwnd, 2, 4000, None);
-                0
-            }
-            WM_TIMER => {
-                // the countdown of an unconfirmed display change: at 0 it goes back by itself
-                if APP.with_borrow_mut(|a| {
-                    (a.pending > 0)
-                        .then(|| a.pending -= 1)
-                        .is_some_and(|_| a.pending == 0)
-                }) {
-                    finish_confirm(hwnd, false);
-                } else {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_MOUSEMOVE => {
-                if let Some(src) = APP.with_borrow(|a| a.drag) {
-                    let (mut rc, dpi) = (std::mem::zeroed::<RECT>(), APP.with_borrow(|a| a.dpi));
-                    GetClientRect(hwnd, &mut rc);
-                    let (l, r) = track(rc.right, dpi);
-                    audio::set_volume(src, slider_value((lp & 0xFFFF) as i16 as i32, l, r));
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                if APP.with_borrow(|a| a.arr.is_some()) {
-                    let mut rc = std::mem::zeroed::<RECT>();
-                    GetClientRect(hwnd, &mut rc);
-                    let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                    APP.with_borrow_mut(|a| {
-                        let Some(bx) = arr_box(a, rc.right) else {
-                            return;
-                        };
-                        let (px, py) = arr_map(&a.layout, bx).desk(x, y);
-                        if let Some(d) = a.arr.as_mut() {
-                            d.cur = (px - d.grab.0, py - d.grab.1);
-                            let m = a.layout[d.idx];
-                            d.moved |= (d.cur.0 - m.x).abs() + (d.cur.1 - m.y).abs() > 60;
-                        }
-                    });
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                let mut te = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                TrackMouseEvent(&mut te);
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let over = APP.with_borrow_mut(|a| {
-                    let it = pick_item(a, rc.right, rc.bottom, x, y);
-                    let pk = a.pick.as_mut()?;
-                    let old = pk.hover;
-                    pk.hover = it.or(old);
-                    Some(old != pk.hover)
-                });
-                if over.is_some() {
-                    if over == Some(true) {
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                    return 0; // rows under an open list do not light up
-                }
-                let changed = APP.with_borrow_mut(|a| {
-                    let side = a.dpi * SIDE / 96;
-                    let now = a.pages.get(a.page).and_then(|pg| {
-                        (x >= side)
-                            .then(|| row_at_scrolled(a, y))
-                            .flatten()
-                            .filter(|&i| {
-                                !matches!(
-                                    pg.rows[i],
-                                    Row::Info(..) | Row::Header(_) | Row::Arrange(_)
-                                )
-                            })
-                    });
-                    std::mem::replace(&mut a.hover, now) != now
-                });
-                if changed {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_LBUTTONUP => {
-                ReleaseCapture();
-                let dropped = APP.with_borrow_mut(|a| {
-                    a.drag = None;
-                    a.arr.take().map(|d| (d, a.layout.clone()))
-                });
-                if let Some((d, mons)) = dropped {
-                    let m = mons[d.idx];
-                    if d.moved {
-                        // flush against the nearest edge of another display; Windows refuses gaps and overlaps
-                        let others: Vec<_> = mons
-                            .iter()
-                            .enumerate()
-                            .filter(|(j, _)| *j != d.idx)
-                            .map(|(_, m)| *m)
-                            .collect();
-                        let (x, y) = display::snap(d.cur.0, d.cur.1, m.w, m.h, &others);
-                        if (x, y) != (m.x, m.y) && !display::move_monitor(d.idx, x, y) {
-                            APP.with_borrow_mut(|a| a.msg = Some(t!("Windows не приняла такое расположение", "Windows did not accept that arrangement", ja: "Windows がその配置を受け付けませんでした", pt: "O Windows não aceitou essa disposição", zh: "Windows 未接受该排列", es: "Windows no aceptó esa disposición", de: "Windows hat diese Anordnung nicht akzeptiert", fr: "Windows n’a pas accepté cette disposition", tr: "Windows bu ekran düzenini kabul etmedi", tw: "Windows 未接受該排列方式").into()));
-                        }
+            Act2::Wifi(n) => wifi_click(hwnd, n),
+            Act2::Adapter(name) => {
+                EXPANDED.with_borrow_mut(|e| {
+                    *e = if e.as_deref() == Some(name.as_str()) {
+                        None
                     } else {
-                        display::select_monitor(d.idx); // a click picks the display the rows below act on
-                    }
-                    refresh_page(hwnd);
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                0
-            }
-            WM_LBUTTONDOWN => {
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                // an open list takes the click: an item is chosen, anywhere else only closes it
-                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                if let Some(picked) = APP.with_borrow_mut(|a| {
-                    let it = pick_item(a, rc.right, rc.bottom, x, y);
-                    a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
-                }) {
-                    if let Some((op, i)) = picked {
-                        choose(hwnd, op, i);
-                    }
-                    InvalidateRect(hwnd, null(), 0);
-                    return 0;
-                }
-                // a finished Wi-Fi message goes with the next click; a prompt or a running connection keeps its own
-                APP.with_borrow_mut(|a| {
-                    if a.prompt.is_none() && a.connecting.is_none() {
-                        a.msg = None;
+                        Some(name)
                     }
                 });
-                match click(
-                    (lp & 0xFFFF) as i16 as i32,
-                    (lp >> 16) as i16 as i32,
-                    rc.right,
-                ) {
-                    Some(Act::Do(Op::Radio)) => {
-                        wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
-                        SetTimer(hwnd, 2, 1500, None);
-                    }
-                    Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
-                    Some(Act::Do(op)) => display_or_mute(hwnd, op),
-                    Some(Act::Pick(op, row)) => open_pick(hwnd, op, row),
-                    Some(Act::Volume(v, src)) => {
-                        audio::set_volume(src, v);
-                        SetCapture(hwnd);
-                        APP.with_borrow_mut(|a| a.drag = Some(src));
-                    }
-                    Some(Act::Cmd(cmd)) => {
-                        let label = APP.with_borrow(|a| {
-                            row_at_scrolled(a, (lp >> 16) as i16 as i32).and_then(|i| {
-                                match a.pages.get(a.page)?.rows.get(i)? {
-                                    Row::Item(l, ..) => Some(l.clone()),
-                                    _ => None,
-                                }
-                            })
-                        });
-                        run_cmd(hwnd, &label.unwrap_or_default(), cmd);
-                    }
-                    Some(Act::Arr(x, y)) => {
-                        let started = APP.with_borrow_mut(|a| {
-                            let bx = arr_box(a, rc.right)?;
-                            let (px, py) = arr_map(&a.layout, bx).desk(x, y);
-                            let i = a.layout.iter().position(|m| {
-                                px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h
-                            })?;
-                            let m = a.layout[i];
-                            a.arr = Some(ArrDrag {
-                                idx: i,
-                                grab: (px - m.x, py - m.y),
-                                cur: (m.x, m.y),
-                                moved: false,
-                            });
-                            Some(())
-                        });
-                        if started.is_some() {
-                            SetCapture(hwnd);
-                        }
-                    }
-                    Some(Act::Page(i)) => goto(hwnd, i),
-                    Some(Act::Flip(k, n, v)) => {
-                        if sys::set_hkcu_dword(k, n, v) {
-                            if k == PERSONALIZE {
-                                sys::announce_theme();
-                            } else if k == ext::INET {
-                                ext::proxy_changed();
-                            }
-                        }
-                    }
-                    Some(Act::Menu(clsid, on)) => {
-                        menu::set(&clsid, on);
-                        refresh_page(hwnd);
-                    }
-                    Some(Act::Wifi(n)) => wifi_click(hwnd, n),
-                    Some(Act::Adapter(name)) => {
-                        EXPANDED.with_borrow_mut(|e| {
-                            *e = if e.as_deref() == Some(name.as_str()) {
-                                None
-                            } else {
-                                Some(name)
-                            }
-                        });
-                        refresh_page(hwnd);
-                    }
-                    None => {}
-                }
-                InvalidateRect(hwnd, null(), 0);
-                0
+                refresh_page(hwnd);
             }
-            WM_RBUTTONUP => {
-                wifi_menu(hwnd, (lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
-                0
-            }
-            WM_KEYDOWN => {
-                match wp as u16 {
-                    VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN
-                        if APP.with_borrow(|a| a.pick.is_some()) =>
-                    {
-                        // keys in an open list: arrows move, Enter chooses, Esc closes
-                        let key = wp as u16;
-                        let go = APP.with_borrow_mut(|a| {
-                            let pk = a.pick.as_mut()?;
-                            let n = pk.items.len();
-                            match key {
-                                VK_UP | VK_DOWN => {
-                                    let h = pk.hover.map_or(0, |h| {
-                                        if key == VK_UP {
-                                            h.saturating_sub(1)
-                                        } else {
-                                            (h + 1).min(n - 1)
-                                        }
-                                    });
-                                    pk.hover = Some(h);
-                                    pk.top = pk.top.min(h).max((h + 1).saturating_sub(PICK_MAX));
-                                    None
-                                }
-                                VK_RETURN => {
-                                    a.pick.take().and_then(|pk| pk.hover.map(|h| (pk.op, h)))
-                                }
-                                _ => {
-                                    a.pick = None;
-                                    None
-                                }
-                            }
-                        });
-                        if let Some((op, i)) = go {
-                            choose(hwnd, op, i);
-                        }
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                    VK_ESCAPE => {
-                        if APP.with_borrow(|a| a.pending > 0) {
-                            finish_confirm(hwnd, false);
-                        } else if APP.with_borrow(|a| a.prompt.is_some()) {
-                            close_prompt(hwnd);
-                            InvalidateRect(hwnd, null(), 0);
-                        } else {
-                            DestroyWindow(hwnd);
-                        }
-                    }
-                    VK_RETURN if APP.with_borrow(|a| a.pending > 0) => finish_confirm(hwnd, true),
-                    k @ (VK_UP | VK_DOWN) => {
-                        let to = APP.with_borrow(|a| {
-                            if k == VK_UP {
-                                a.page.saturating_sub(1)
-                            } else {
-                                (a.page + 1).min(a.pages.len() - 1)
-                            }
-                        });
-                        goto(hwnd, to);
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                    _ => {}
-                }
-                0
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            Act2::Tweak(spec) => tweak_act(hwnd, spec),
         }
+        invalidate(hwnd);
+    }
+}
+
+/// A switch of the System page: the journal applies the tweak (keeping a backup) or reverts it.
+unsafe fn tweak_act(hwnd: HWND, spec: &'static winrust_common::tweaks::TweakSpec) {
+    unsafe {
+        let mut j = APP.with_borrow_mut(|a| a.journal.take());
+        if j.is_none() {
+            j = Journal::open_default().ok();
+        }
+        let msg = if let Some(jr) = j.as_mut() {
+            let applied = jr.is_applied(spec).unwrap_or(false);
+            // a careful tweak waits for a second click on the same row
+            if spec.requires_confirm && !applied && !once_more(spec.id) {
+                None
+            } else {
+                let r = if applied {
+                    jr.revert(spec.id).map(|_| ())
+                } else {
+                    jr.apply(spec)
+                };
+                Some(match r {
+                    Ok(()) => {
+                        if applied {
+                            tf!("«{}» возвращено как было", "\"{}\" reverted", ja: "「{}」を元に戻しました", pt: "\"{}\" revertido", zh: "已将“{}”恢复原状", es: "«{}» se revirtió", de: "„{}“ wurde zurückgesetzt", fr: "« {} » a été annulé", tr: "\"{}\" geri alındı", tw: "「{}」已還原", tweak_title(spec))
+                        } else {
+                            tf!("«{}» применено", "\"{}\" applied", ja: "「{}」を適用しました", pt: "\"{}\" aplicado", zh: "已应用“{}”", es: "«{}» se aplicó", de: "„{}“ wurde angewendet", fr: "« {} » a été appliqué", tr: "\"{}\" uygulandı", tw: "「{}」已套用", tweak_title(spec))
+                        }
+                    }
+                    Err(e) => e.to_string(),
+                })
+            }
+        } else {
+            Some(t!("Журнал твиков недоступен", "The tweaks journal is unavailable", ja: "調整ジャーナルを利用できません", pt: "O diário de ajustes está indisponível", zh: "调整日志不可用", es: "El diario de ajustes no está disponible", de: "Das Optimierungs-Journal ist nicht verfügbar", fr: "Le journal des réglages est indisponible", tr: "Ayarlama günlüğü kullanılamıyor", tw: "調整日誌無法使用", ko: "조정 저널을 사용할 수 없음").into())
+        };
+        APP.with_borrow_mut(|a| {
+            a.journal = j;
+            if let Some(m) = msg {
+                a.msg = Some(m);
+            }
+        });
+        refresh_page(hwnd);
+        invalidate(hwnd);
     }
 }
 
@@ -2799,49 +1868,1694 @@ fn main() {
     }
     audio::init();
     unsafe {
-        let (mut token, mut input): (
-            usize,
-            windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput,
-        ) = (0, std::mem::zeroed());
-        input.GdiplusVersion = 1;
-        windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
         let dpi = GetDpiForSystem() as i32;
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
-        let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
-        APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
-        refresh_fonts();
-        let (inst, class) = (GetModuleHandleW(null()), wide("WinRustSettings"));
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: inst,
-            hIcon: LoadIconW(inst, 1 as _),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: class.as_ptr(),
+        // the stored theme wins; without one the shared WinRust style decides (once, then it is stored)
+        if stored_theme().is_none() {
+            let id = ThemeId::from_legacy_style(style::style().name()).unwrap_or(ThemeId::Ruby);
+            let _ = wapi::reg_set_sz(RegRoot::Hkcu, SETTINGS_KEY, "Theme", id.name());
+        }
+        let (pg, lay) = (pages(), display::layout()); // read before the window: COM calls inside can pump messages
+        APP.with_borrow_mut(|a| {
+            a.pages = pg;
+            a.page = start;
+            a.dpi = dpi;
+            a.layout = lay;
+            a.nav.set_count(a.pages.len());
+        });
+        let title = t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定").to_string();
+        let cfg = WindowConfig {
+            width: 940 * dpi / 96,
+            height: 620 * dpi / 96,
+            ..WindowConfig::new("WinRustSettings", &title)
         };
-        RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
+        let hwnd = create_window(cfg, Ui).expect("settings window");
         frame(hwnd);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
         goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
-        SetTimer(hwnd, 2, 4000, None);
-        let mut m: MSG = std::mem::zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
+        set_timer(hwnd, 2, 4000);
+        run_message_loop();
+    }
+}
+
+const SIDE: i32 = 248;
+const ROW_H: i32 = 52;
+const NAV_H: i32 = 40;
+const BAR_H: i32 = 64;
+const COL_MAX: i32 = 760;
+
+/// Left and right edge of the content column (device px): at most `COL_MAX` wide, centred in the space beside the sidebar.
+fn col(cw: i32, dpi: i32) -> (i32, i32) {
+    let p = |v: i32| v * dpi / 96;
+    let avail = cw - p(SIDE);
+    let w = (avail - p(64)).min(p(COL_MAX)).max(p(200));
+    let l = p(SIDE) + ((avail - w) / 2).max(p(16));
+    (l, l + w)
+}
+
+/// Left and right end of the volume slider's bar for a client width `cw`.
+fn track(cw: i32, dpi: i32) -> (i32, i32) {
+    let p = |v: i32| v * dpi / 96;
+    let (_, r) = col(cw, dpi);
+    (r - p(18 + 220), r - p(18))
+}
+
+/// The volume (0..=1) a click or drag at `x` means.
+fn slider_value(x: i32, l: i32, r: i32) -> f32 {
+    (((x - l) as f32 / (r - l).max(1) as f32).clamp(0.0, 1.0) * 100.0).round() / 100.0
+}
+
+struct Map {
+    s: f32,
+    cx: f32,
+    cy: f32,
+    ox: f32,
+    oy: f32,
+}
+
+impl Map {
+    fn dev(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            (self.ox + (x as f32 - self.cx) * self.s) as i32,
+            (self.oy + (y as f32 - self.cy) * self.s) as i32,
+        )
+    }
+    fn desk(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            ((x as f32 - self.ox) / self.s + self.cx) as i32,
+            ((y as f32 - self.oy) / self.s + self.cy) as i32,
+        )
+    }
+}
+
+/// Fits the displays into `bx`, with room around them to drag a display to the other side.
+fn arr_map(mons: &[display::Mon], bx: RECT) -> Map {
+    let l = mons.iter().map(|m| m.x).min().unwrap_or(0);
+    let t = mons.iter().map(|m| m.y).min().unwrap_or(0);
+    let r = mons.iter().map(|m| m.x + m.w).max().unwrap_or(1);
+    let b = mons.iter().map(|m| m.y + m.h).max().unwrap_or(1);
+    let (w, h) = (
+        ((r - l) as f32 * 1.8).max(1.0),
+        ((b - t) as f32 * 1.8).max(1.0),
+    );
+    let s = ((bx.right - bx.left) as f32 / w)
+        .min((bx.bottom - bx.top) as f32 / h)
+        .max(0.0001);
+    Map {
+        s,
+        cx: (l + r) as f32 / 2.0,
+        cy: (t + b) as f32 / 2.0,
+        ox: (bx.left + bx.right) as f32 / 2.0,
+        oy: (bx.top + bx.bottom) as f32 / 2.0,
+    }
+}
+
+/// Title bar in the theme's colours: dark caption buttons on dark themes, square corners for Win98.
+unsafe fn frame(hwnd: HWND) {
+    let (id, square) = APP.with_borrow(|a| (a.theme_id, a.theme_id == ThemeId::Win98));
+    let t = ThemeTokens::load(id);
+    let lum = |c: u32| {
+        let (r, g, b) = rgb_parts(c);
+        r as u32 * 299 + g as u32 * 587 + b as u32 * 114
+    };
+    let set = |attr: u32, v: u32| unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            &v as *const u32 as _,
+            4,
+        )
+    };
+    set(20, (lum(t.bg) < lum(t.text)) as u32); // dark caption buttons, except on light themes
+    set(35, t.bg); // caption colour: one surface with the page
+    set(36, t.text); // caption text
+    set(34, t.line); // border
+    set(33, if square { 1 } else { 2 }); // corners: square / round
+}
+
+/// A click found in the state while a frame painted, applied after it (the handlers re-enter the state).
+enum Act {
+    Page(usize),
+    Row(usize),
+    Pick(usize), // an item of the open drop-down
+    ClosePick,
+    Confirm(bool), // keep / revert the temporary display mode
+    SubmitPrompt,
+    Refresh,                             // read the page again (a thread or a timer finished)
+    DropArr(ArrDrag, Vec<display::Mon>), // a dragged display was let go
+    WifiMenu(wifi::Net, i32, i32),       // right click on a saved network
+}
+
+/// The row's own action table (from the state, outside the paint).
+enum Act2 {
+    Do(Op),
+    Pick(Op),
+    Cmd(Cmd),
+    Flip(&'static str, &'static str, u32),
+    Menu(String, bool),
+    Wifi(wifi::Net),
+    Adapter(String),
+    Tweak(&'static winrust_common::tweaks::TweakSpec),
+}
+
+/// The window's behaviour; the machinery of winrust-ui drives it, the state lives in APP.
+struct Ui;
+
+impl WindowHandler for Ui {
+    fn handle(&mut self, event: WindowEvent<'_>, hwnd: HWND) -> Option<LRESULT> {
+        APP.with_borrow_mut(|a| a.event(event, hwnd));
+        // the clicks found while painting act now, outside the borrow of the state
+        while let Some(a) = APP.with_borrow_mut(|a| (!a.acts.is_empty()).then(|| a.acts.remove(0)))
+        {
+            unsafe { apply_act(hwnd, a) };
         }
+        Some(0)
+    }
+}
+
+unsafe fn apply_act(hwnd: HWND, a: Act) {
+    unsafe {
+        match a {
+            Act::Page(i) => goto(hwnd, i),
+            Act::Row(i) => row_act(hwnd, i),
+            Act::Pick(item) => {
+                let Some(pk) = APP.with_borrow_mut(|a| a.pick.take()) else {
+                    return;
+                };
+                choose(hwnd, pk.op, item);
+            }
+            Act::ClosePick => APP.with_borrow_mut(|a| a.pick = None),
+            Act::Confirm(keep) => finish_confirm(hwnd, keep),
+            Act::SubmitPrompt => submit_prompt(hwnd),
+            Act::Refresh => refresh_page(hwnd),
+            Act::DropArr(d, mons) => drop_arr(hwnd, d, mons),
+            Act::WifiMenu(n, x, y) => wifi_menu_pick(hwnd, n, x, y),
+        }
+    }
+}
+
+impl App {
+    fn event(&mut self, event: WindowEvent<'_>, hwnd: HWND) -> Option<LRESULT> {
+        match event {
+            WindowEvent::Paint {
+                dc, scale, client, ..
+            } => {
+                self.dpi = (scale.factor() * 96.0) as i32;
+                self.paint(dc, scale, client);
+                Some(0)
+            }
+            WindowEvent::DpiChanged { scale, .. } => {
+                self.dpi = (scale.factor() * 96.0) as i32;
+                invalidate(hwnd);
+                Some(0)
+            }
+            WindowEvent::Mouse {
+                ev, info, scale, ..
+            } => {
+                self.dpi = (scale.factor() * 96.0) as i32;
+                self.mouse(ev, info, hwnd)
+            }
+            WindowEvent::KeyDown { vk, ctrl, shift } => self.key(vk, ctrl, shift, hwnd),
+            WindowEvent::Char { unit } => self.char_input(unit, hwnd),
+            WindowEvent::Timer { id } => self.timer(id, hwnd),
+            WindowEvent::Destroy => {
+                self.prompt = None;
+                self.msg = None;
+                None
+            }
+            WindowEvent::Other {
+                msg,
+                wparam,
+                lparam,
+            } => self.other(msg, wparam, lparam, hwnd),
+            _ => None,
+        }
+    }
+
+    fn mouse(&mut self, ev: MouseEv, info: MouseInfo, hwnd: HWND) -> Option<LRESULT> {
+        let lp = ((info.pos.y as isize & 0xFFFF) << 16) | (info.pos.x as isize & 0xFFFF);
+        match ev {
+            MouseEv::Move => {
+                self.im.on_message(WM_MOUSEMOVE, 0, lp);
+                if let Some(src) = self.drag {
+                    // the volume follows the pointer while the button is held (SetCapture keeps the moves)
+                    let (tl, tr) = self.track_x();
+                    audio::set_volume(src, slider_value(info.pos.x, tl, tr));
+                    invalidate(hwnd);
+                }
+                // the picture follows the pointer while the button is held
+                let bx = self
+                    .arr
+                    .as_ref()
+                    .map(|_| self.arr_box())
+                    .filter(|b| b.right > 0);
+                if let Some(bx) = bx {
+                    let (px, py) = arr_map(&self.layout, bx).desk(info.pos.x, info.pos.y);
+                    if let Some(d) = self.arr.as_mut() {
+                        d.cur = (px - d.grab.0, py - d.grab.1);
+                        d.moved = true;
+                    }
+                    invalidate(hwnd);
+                }
+            }
+            MouseEv::LeftDown => {
+                self.im.on_message(WM_LBUTTONDOWN, 0, lp);
+            }
+            MouseEv::LeftUp => {
+                self.im.on_message(WM_LBUTTONUP, 0, lp);
+            }
+            MouseEv::Leave => {
+                self.im.on_message(WM_MOUSEMOVE, 0, -1); // off the window: nothing hovers
+            }
+            _ => {}
+        }
+        match ev {
+            MouseEv::Wheel { delta } => {
+                if let Some(pk) = self.pick.as_mut() {
+                    let max = pk.items.len().saturating_sub(PICK_MAX);
+                    pk.top = (pk.top as i64 - (delta / 120) as i64).clamp(0, max as i64) as usize;
+                } else {
+                    self.list.on_wheel(delta);
+                }
+                invalidate(hwnd);
+            }
+            MouseEv::LeftDown => {
+                // a finished Wi-Fi message goes with the next click; a prompt or a running connection keeps its own
+                if self.prompt.is_none() && self.connecting.is_none() {
+                    self.msg = None;
+                }
+                // the sliders and the arrangement picture act on the press (they drag)
+                if self.pick.is_none()
+                    && let Some(i) = self.row_at(info.pos)
+                    && let Some(row) = self.pages.get(self.page).and_then(|pg| pg.rows.get(i))
+                {
+                    match row {
+                        Row::Slider(_, src) => {
+                            let (tl, tr) = self.track_x();
+                            audio::set_volume(*src, slider_value(info.pos.x, tl, tr));
+                            self.drag = Some(*src);
+                            unsafe { SetCapture(hwnd) };
+                        }
+                        Row::Arrange(k) => self.arr_start(hwnd, *k, info.pos),
+                        _ => {}
+                    }
+                }
+                invalidate(hwnd);
+            }
+            MouseEv::LeftUp => {
+                unsafe { ReleaseCapture() };
+                self.drag = None;
+                if let Some(d) = self.arr.take() {
+                    self.acts.push(Act::DropArr(d, self.layout.clone()));
+                }
+                invalidate(hwnd);
+            }
+            _ => {}
+        }
+        Some(0)
+    }
+
+    fn key(&mut self, vk: u16, ctrl: bool, shift: bool, hwnd: HWND) -> Option<LRESULT> {
+        // keys in an open list: arrows move, Enter chooses, Esc closes
+        if self.pick.is_some() && matches!(vk, VK_UP | VK_DOWN | VK_RETURN | VK_ESCAPE) {
+            match vk {
+                VK_UP | VK_DOWN => {
+                    if let Some(pk) = self.pick.as_mut() {
+                        let n = pk.items.len();
+                        match pk.hover {
+                            Some(h) => {
+                                pk.hover = Some(if vk == VK_UP {
+                                    h.saturating_sub(1)
+                                } else {
+                                    (h + 1).min(n - 1)
+                                });
+                            }
+                            None => pk.hover = Some(0),
+                        }
+                        if let Some(h) = pk.hover {
+                            pk.top = pk.top.min(h).max((h + 1).saturating_sub(PICK_MAX));
+                        }
+                    }
+                }
+                VK_RETURN => {
+                    let picked = self.pick.take().and_then(|pk| pk.hover.map(|h| (pk.op, h)));
+                    if let Some((_, h)) = picked {
+                        self.acts.push(Act::Pick(h));
+                    }
+                }
+                _ => self.pick = None,
+            }
+            invalidate(hwnd);
+            return Some(0);
+        }
+        if vk == VK_ESCAPE {
+            if self.pending > 0 {
+                self.acts.push(Act::Confirm(false));
+            } else if self.prompt.is_some() {
+                self.close_prompt();
+                self.msg = None;
+                invalidate(hwnd);
+            } else {
+                unsafe { DestroyWindow(hwnd) };
+            }
+            return Some(0);
+        }
+        if vk == VK_RETURN && self.pending > 0 {
+            self.acts.push(Act::Confirm(true));
+            return Some(0);
+        }
+        if self.prompt.is_some() {
+            // the prompt's field: editing keys; Enter submits (Act::SubmitPrompt)
+            match self.edit.handle_key(vk, ctrl, shift) {
+                EditAction::Paste => {
+                    self.edit.paste_from_clipboard();
+                }
+                EditAction::Copy(text) | EditAction::Cut(text) => {
+                    TextInput::copy_to_clipboard(&text);
+                }
+                _ => {}
+            }
+            if vk == VK_RETURN {
+                self.acts.push(Act::SubmitPrompt);
+            }
+            invalidate(hwnd);
+            return Some(0);
+        }
+        // focus and activation (Tab, Enter, Space) live in the one-pass state
+        self.im.set_shift(shift);
+        if self.im.on_message(WM_KEYDOWN, vk as usize, 0) {
+            invalidate(hwnd);
+        }
+        if vk == VK_UP || vk == VK_DOWN {
+            let to = if vk == VK_UP {
+                self.page.saturating_sub(1)
+            } else {
+                (self.page + 1).min(self.pages.len().saturating_sub(1))
+            };
+            if to != self.page {
+                self.acts.push(Act::Page(to));
+            }
+            return Some(0);
+        }
+        None
+    }
+
+    fn char_input(&mut self, unit: u16, hwnd: HWND) -> Option<LRESULT> {
+        if self.prompt.is_some() {
+            match self.edit.handle_char(unit) {
+                EditAction::Paste => {
+                    self.edit.paste_from_clipboard();
+                }
+                EditAction::Copy(text) | EditAction::Cut(text) => {
+                    TextInput::copy_to_clipboard(&text);
+                }
+                _ => {}
+            }
+            invalidate(hwnd);
+            return Some(0);
+        }
+        None
+    }
+
+    fn timer(&mut self, id: usize, hwnd: HWND) -> Option<LRESULT> {
+        match id {
+            3 => {
+                unsafe { KillTimer(hwnd, 3) };
+                if let Some((ssid, ..)) = self.connecting.take() {
+                    self.msg = Some(
+                        tf!("«{}» не ответила за 30 с", "\"{}\" did not answer in 30 s", ja: "「{}」が 30 秒以内に応答しませんでした", pt: "\"{}\" não respondeu em 30 s", zh: "“{}”在 30 s 内未响应", es: "«{}» no respondió en 30 s", de: "„{}“ hat nicht innerhalb von 30 s geantwortet", fr: "« {} » n’a pas répondu en 30 s", tr: "\"{}\" 30 saniyede yanıt vermedi", tw: "「{}」在 30 秒內未回應", ssid),
+                    );
+                    invalidate(hwnd);
+                }
+            }
+            2 => {
+                self.ticks += 1;
+                if self.page == NET_PAGE && self.ticks.is_multiple_of(8) {
+                    wifi::scan(); // about every 30 s; the result arrives as an event
+                }
+                if self.page == BT_PAGE {
+                    bt::refresh(ping);
+                }
+                if self.page != APPS_PAGE {
+                    self.acts.push(Act::Refresh); // the pages whose values change by themselves
+                }
+                set_timer(hwnd, 2, 4000);
+            }
+            _ => {
+                // the countdown of an unconfirmed display change: at 0 it goes back by itself
+                if self.pending > 0 {
+                    self.pending -= 1;
+                    if self.pending == 0 {
+                        self.acts.push(Act::Confirm(false));
+                    } else {
+                        invalidate(hwnd);
+                    }
+                }
+            }
+        }
+        Some(0)
+    }
+
+    fn other(&mut self, msg: u32, wp: WPARAM, lp: LPARAM, hwnd: HWND) -> Option<LRESULT> {
+        if msg == style::msg() {
+            style::reload(); // the style changed in the topbar menu: repaint in it
+            if stored_theme().is_none() {
+                // the user has not picked a theme here: follow the shared one
+                self.theme_id =
+                    ThemeId::from_legacy_style(style::style().name()).unwrap_or(ThemeId::Ruby);
+            }
+            unsafe { frame(hwnd) };
+            invalidate(hwnd);
+            return Some(0);
+        }
+        if msg == wifi::WM_WIFI {
+            if wp as i32 == wlan_notification_acm_connection_complete && lp != 0 {
+                let (reason, profile) = unsafe { *Box::from_raw(lp as *mut (u32, String)) };
+                // only the connection this window started: Windows also reports its own automatic ones
+                if let Some((ssid, prof, new)) = self.connecting.take_if(|c| c.1 == profile) {
+                    unsafe { KillTimer(hwnd, 3) };
+                    let m = (reason != 0).then(|| {
+                        if new {
+                            wifi::forget(&prof); // a wrong password is not kept: the next click asks again
+                        }
+                        tf!("Не удалось подключиться к «{}»: {}", "Could not connect to \"{}\": {}", ja: "「{}」に接続できませんでした: {}", pt: "Não foi possível conectar a \"{}\": {}", zh: "无法连接到“{}”：{}", es: "No se pudo conectar a «{}»: {}", de: "Verbindung mit „{}“ nicht möglich: {}", fr: "Impossible de se connecter à « {} » : {}", tr: "\"{}\" ağına bağlanılamadı: {}", tw: "無法連線至「{}」：{}", ssid, wifi::reason_text(reason))
+                    });
+                    self.msg = m;
+                }
+            }
+            if self.page == NET_PAGE {
+                self.acts.push(Act::Refresh);
+            }
+            return Some(0);
+        }
+        if msg == WM_NOTE {
+            let m = unsafe { *Box::from_raw(lp as *mut String) };
+            self.msg = Some(m);
+            self.acts.push(Act::Refresh);
+            return Some(0);
+        }
+        if msg == WM_REFRESH {
+            if let Some(m) = bt::take_note() {
+                self.msg = Some(m);
+            }
+            self.acts.push(Act::Refresh);
+            return Some(0);
+        }
+        if msg == WM_RBUTTONUP {
+            // a saved network gets a system menu (connect / disconnect, forget)
+            let x = ((lp & 0xFFFF) as u16 as i16) as i32;
+            let y = ((lp >> 16) as u16 as i16) as i32;
+            if let Some(n) = self.wifi_hit(x, y) {
+                self.acts.push(Act::WifiMenu(n, x, y));
+            }
+            return Some(0);
+        }
+        None
+    }
+
+    /// The saved network under a client point (the rows' own VirtualList does the arithmetic).
+    fn wifi_hit(&self, x: i32, y: i32) -> Option<wifi::Net> {
+        if x < self.dpi * SIDE / 96 {
+            return None;
+        }
+        let i = self
+            .list
+            .index_at_y(PhysicalPx(y), PhysicalPx(self.list_rc.top))?;
+        match self.pages.get(self.page)?.rows.get(i)? {
+            Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    /// The row under a client point, if the rows area is where the pointer is.
+    fn row_at(&self, pt: PtP) -> Option<usize> {
+        if pt.x < self.list_rc.left
+            || pt.x > self.list_rc.right
+            || pt.y < self.list_rc.top
+            || pt.y > self.list_rc.bottom
+        {
+            return None;
+        }
+        self.list
+            .index_at_y(PhysicalPx(pt.y), PhysicalPx(self.list_rc.top))
+    }
+
+    /// Left and right end of the volume sliders (device px), as the rows show them.
+    fn track_x(&self) -> (i32, i32) {
+        let (a, b) = track(self.list_rc.right - self.list_rc.left, self.dpi);
+        (a + self.list_rc.left, b + self.list_rc.left)
+    }
+
+    /// The rectangle of the arrangement picture: the four consecutive Arrange rows of the open page.
+    /// The picture's rectangle on screen (device px), from the page's first arrangement slot.
+    fn arr_box(&self) -> RECT {
+        let p = |v: i32| v * self.dpi / 96;
+        let pitch = p(ROW_H);
+        let Some(i0) = self
+            .pages
+            .get(self.page)
+            .and_then(|pg| pg.rows.iter().position(|r| matches!(r, Row::Arrange(_))))
+        else {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+        };
+        let vr = self.list.visible_range();
+        if !vr.contains(&i0) {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+        }
+        let top = self.list_rc.top + (i0 - vr.start) as i32 * pitch;
+        RECT {
+            left: self.list_rc.left + p(16),
+            top: top + p(10),
+            right: self.list_rc.right - p(16),
+            bottom: top + p(ROW_H * 4) - p(10),
+        }
+    }
+
+    /// Starts dragging the display of the arrangement picture under `pt`.
+    fn arr_start(&mut self, hwnd: HWND, _k: u8, pt: PtP) {
+        let bx = self.arr_box();
+        if bx.right == 0 {
+            return;
+        }
+        let (px, py) = arr_map(&self.layout, bx).desk(pt.x, pt.y);
+        let Some(idx) = self
+            .layout
+            .iter()
+            .position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)
+        else {
+            return;
+        };
+        let m = self.layout[idx];
+        self.arr = Some(ArrDrag {
+            idx,
+            grab: (px - m.x, py - m.y),
+            cur: (m.x, m.y),
+            moved: false,
+        });
+        unsafe { SetCapture(hwnd) };
+    }
+
+    /// Hides the prompt and wipes its field (it may hold a password).
+    fn close_prompt(&mut self) {
+        if self.prompt.take().is_some() {
+            self.edit.set_text("");
+            self.edit.clear_selection();
+        }
+    }
+
+    fn paint(&mut self, dc: HDC, scale: DpiScale, client: RectP) {
+        let tokens = ThemeTokens::load(self.theme_id);
+        let rad = if self.theme_id == ThemeId::Win98 {
+            0.0
+        } else {
+            12.0
+        };
+        let p = |v: i32| v * self.dpi / 96; // logical -> device
+        let mut buf = DoubleBufferedDc::new(dc, client, tokens.bg);
+        let hdc = buf.dc();
+        let Some(gfx) = Gfx::from_dc(hdc) else {
+            self.im.end_frame();
+            return;
+        };
+        let side_w = p(SIDE);
+        let content = RectP {
+            left: side_w + p(1),
+            top: client.top,
+            right: client.right,
+            bottom: client.bottom,
+        };
+        let (cl, cr) = {
+            let (a, b) = col(content.right - content.left, self.dpi);
+            (a + content.left, b + content.left)
+        };
+        let bar_rc = RectP {
+            left: cl,
+            top: client.bottom - p(BAR_H) - p(6),
+            right: cr,
+            bottom: client.bottom - p(6),
+        };
+
+        // the frame of the page: head, then the rows area; the bottom bar is pinned
+        {
+            let title = self
+                .pages
+                .get(self.page)
+                .map(|pg| pg.title.as_str())
+                .unwrap_or("");
+            let mut ui = ImUi::begin(&mut self.im, &buf, content, &tokens, &mut self.fonts, scale);
+            ui.heading(title);
+            ui.spacer(4.0);
+            self.list_rc = ui.remaining_rect();
+            ui.pin_bottom(p(BAR_H) as f32 + 12.0);
+        }
+
+        // ---- sidebar: the pages
+        let nav_top = p(52);
+        self.nav.set_count(self.pages.len());
+        self.nav
+            .set_viewport(PhysicalPx((client.bottom - nav_top).max(1)), scale);
+        self.nav.paint(
+            PtP {
+                x: p(12),
+                y: nav_top,
+            },
+            side_w - p(24),
+            |i, rc| {
+                nav_row(
+                    &mut self.im,
+                    &mut self.fonts,
+                    &gfx,
+                    hdc,
+                    &self.pages,
+                    self.page,
+                    &tokens,
+                    rad,
+                    scale,
+                    self.dpi,
+                    &mut self.acts,
+                    i,
+                    rc,
+                );
+            },
+        );
+        gfx.fill(
+            RectP {
+                left: side_w,
+                top: client.top,
+                right: side_w + p(1),
+                bottom: client.bottom,
+            },
+            tokens.line,
+        );
+
+        // ---- the rows of the open page
+        let rows: &[Row] = self
+            .pages
+            .get(self.page)
+            .map(|pg| pg.rows.as_slice())
+            .unwrap_or(&[]);
+        self.list.set_count(rows.len());
+        self.list.set_viewport(
+            PhysicalPx((self.list_rc.bottom - self.list_rc.top).max(1)),
+            scale,
+        );
+        let pitch = p(ROW_H);
+        let mut ctx = RowCtx {
+            im: &mut self.im,
+            fonts: &mut self.fonts,
+            gfx: &gfx,
+            hdc,
+            rows,
+            armed: self.armed.as_deref(),
+            layout: &self.layout,
+            arr: self.arr.as_ref(),
+            tokens: &tokens,
+            scale,
+            dpi: self.dpi,
+            rad,
+            cl,
+            cr,
+            acts: &mut self.acts,
+        };
+        let list_rc = self.list_rc;
+        self.list.paint(
+            PtP {
+                x: cl,
+                y: list_rc.top,
+            },
+            cr - cl,
+            |i, rc| {
+                ctx.row(i, rc, pitch);
+            },
+        );
+
+        // ---- the bottom bar (status, prompt, confirm)
+        draw_bar(
+            &mut self.im,
+            &mut self.fonts,
+            &gfx,
+            hdc,
+            bar_rc,
+            &tokens,
+            rad,
+            scale,
+            self.dpi,
+            self.prompt.as_ref(),
+            self.pending,
+            self.msg.as_deref(),
+            self.connecting.is_some(),
+            &self.edit,
+            &mut self.acts,
+        );
+
+        // ---- the open drop-down above everything
+        if let Some(pk) = self.pick.as_ref() {
+            let vr = self.list.visible_range();
+            if vr.contains(&pk.row) {
+                let row_top = list_rc.top + (pk.row - vr.start) as i32 * pitch;
+                draw_pick(
+                    &mut self.im,
+                    &mut self.fonts,
+                    &gfx,
+                    hdc,
+                    pk,
+                    RectP {
+                        left: cl,
+                        top: row_top,
+                        right: cr,
+                        bottom: row_top + pitch,
+                    },
+                    client,
+                    &tokens,
+                    rad,
+                    scale,
+                    self.dpi,
+                    &mut self.acts,
+                );
+            } else {
+                self.acts.push(Act::ClosePick); // its row scrolled away
+            }
+        }
+
+        buf.commit(); // the back buffer goes to the screen
+        self.im.end_frame();
+    }
+}
+
+/// What one row's paint needs; assembled once per frame from disjoint fields of the state.
+struct RowCtx<'a> {
+    im: &'a mut ImState,
+    fonts: &'a mut DpiFontCache,
+    gfx: &'a Gfx,
+    hdc: HDC,
+    rows: &'a [Row],
+    armed: Option<&'a str>,
+    layout: &'a [display::Mon],
+    arr: Option<&'a ArrDrag>,
+    tokens: &'a ThemeTokens,
+    scale: DpiScale,
+    dpi: i32,
+    rad: f32,
+    cl: i32,
+    cr: i32,
+    acts: &'a mut Vec<Act>,
+}
+
+impl RowCtx<'_> {
+    fn p(&self, v: i32) -> i32 {
+        v * self.dpi / 96
+    }
+
+    /// Hover/click/focus of a row in the one-pass state; a click is applied after the frame.
+    fn hit(&mut self, i: usize, rc: RectP, enabled: bool) -> (bool, bool, bool) {
+        let ord = self.im.ordinal(); // consumed in paint order: stable from frame to frame
+        let hov = self.im.hovered(rc);
+        let clk = enabled && (self.im.clicked(rc) || self.im.activated(ord));
+        if clk {
+            self.im.steal_focus(ord);
+            self.acts.push(Act::Row(i));
+        }
+        (hov, clk, enabled && self.im.focused(ord))
+    }
+
+    /// A rounded card end (`top` rounds the top corners, otherwise the bottom ones).
+    fn cap(&mut self, rc: RectP, fill: u32, top: bool) {
+        let mid = (rc.top + rc.bottom) / 2;
+        let half = RectP {
+            left: rc.left,
+            top: if top { rc.top } else { mid },
+            right: rc.right,
+            bottom: if top { mid + 1 } else { rc.bottom },
+        };
+        self.gfx.round_box(half, self.rad, fill, fill);
+        let cover = RectP {
+            left: rc.left,
+            top: if top {
+                half.top + self.rad as i32
+            } else {
+                half.top
+            },
+            right: rc.right,
+            bottom: if top {
+                half.bottom + 1
+            } else {
+                half.bottom - self.rad as i32
+            },
+        };
+        self.gfx.fill(cover, fill);
+    }
+
+    fn label_w(&mut self, rc: RectP, s: &str, color: u32, w: i32) {
+        let r = RectP {
+            left: rc.left + self.p(16),
+            top: rc.top,
+            right: rc.left + self.p(16) + w.max(1),
+            bottom: rc.bottom,
+        };
+        let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+        draw_text_rect(self.hdc, r, s, color, TEXT_LEFT_ELLIPSIS);
+    }
+
+    fn label(&mut self, rc: RectP, s: &str, color: u32) {
+        let w = rc.right - rc.left - self.p(32);
+        self.label_w(rc, s, color, w);
+    }
+
+    /// Two stacked lines (title + description), like the switches of the System page.
+    fn label2(&mut self, rc: RectP, top: &str, bottom: &str, top_color: u32, bottom_color: u32) {
+        let mid = (rc.top + rc.bottom) / 2;
+        let w = rc.right - rc.left - self.p(90);
+        self.label_w(
+            RectP {
+                left: rc.left,
+                top: rc.top + self.p(8),
+                right: rc.right,
+                bottom: mid + self.p(2),
+            },
+            top,
+            top_color,
+            w,
+        );
+        self.label_w(
+            RectP {
+                left: rc.left,
+                top: mid + self.p(2),
+                right: rc.right,
+                bottom: rc.bottom - self.p(6),
+            },
+            bottom,
+            bottom_color,
+            w,
+        );
+    }
+
+    fn value(&mut self, rc: RectP, s: &str, color: u32, width: i32) {
+        let r = RectP {
+            left: rc.right - self.p(16) - width.max(1),
+            top: rc.top,
+            right: rc.right - self.p(16),
+            bottom: rc.bottom,
+        };
+        let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+        draw_text_rect(self.hdc, r, s, color, RIGHT_TEXT);
+    }
+
+    fn chevron(&mut self, rc: RectP, s: &str, color: u32) {
+        self.value(rc, s, color, self.p(30));
+    }
+
+    fn focus_line(&mut self, rc: RectP) {
+        let r = RectP {
+            left: rc.left,
+            top: rc.top + 2,
+            right: rc.left + 3,
+            bottom: rc.bottom - 2,
+        };
+        self.gfx.fill(r, self.tokens.accent);
+    }
+
+    /// The little switch on the right (None: no such device, drawn disabled).
+    fn switch(&mut self, rc: RectP, on: Option<bool>, hov: bool) {
+        let tk = self.tokens;
+        let (w, h) = (self.p(40), self.p(20));
+        let cy = (rc.top + rc.bottom) / 2;
+        let r = RectP {
+            left: rc.right - self.p(16) - w,
+            top: cy - h / 2,
+            right: rc.right - self.p(16),
+            bottom: cy + h / 2,
+        };
+        let (fill, knob) = match on {
+            Some(true) => (tk.accent, rgb(255, 255, 255)),
+            Some(false) => (
+                if hov {
+                    ThemeTokens::mix(tk.dim, tk.text, 0.5)
+                } else {
+                    tk.dim
+                },
+                rgb(255, 255, 255),
+            ),
+            None => (
+                ThemeTokens::mix(tk.line, tk.bg, 0.6),
+                ThemeTokens::mix(tk.dim, tk.bg, 0.55),
+            ),
+        };
+        self.gfx.round_box(r, h as f32 / 2.0, fill, fill);
+        let cx = if on == Some(true) {
+            r.right - h / 2 - self.p(2)
+        } else {
+            r.left + h / 2 + self.p(2)
+        };
+        self.gfx.fill_circle_argb(
+            cx as f32,
+            cy as f32,
+            (h / 2 - self.p(2)) as f32,
+            Gfx::argb(knob, 255),
+        );
+    }
+
+    fn slider(&mut self, rc: RectP, src: audio::Src, hov: bool) {
+        let tk = self.tokens;
+        let (tl, tr) = {
+            let (a, b) = track(self.cr - self.cl, self.dpi);
+            (a + self.cl, b + self.cl)
+        };
+        let v = audio::volume(src);
+        let cy = (rc.top + rc.bottom) / 2;
+        let h = self.p(4);
+        let groove = ThemeTokens::mix(tk.dim, tk.bg, 0.6);
+        self.gfx.round_box(
+            RectP {
+                left: tl,
+                top: cy - h / 2,
+                right: tr,
+                bottom: cy + h / 2,
+            },
+            h as f32 / 2.0,
+            groove,
+            groove,
+        );
+        let x = tl + ((tr - tl) as f32 * v.unwrap_or(0.0)) as i32;
+        self.gfx.round_box(
+            RectP {
+                left: tl,
+                top: cy - h / 2,
+                right: x.max(tl + 1),
+                bottom: cy + h / 2,
+            },
+            h as f32 / 2.0,
+            tk.accent,
+            tk.accent,
+        );
+        if v.is_some() {
+            let rr = self.p(11);
+            self.gfx.fill_circle_argb(
+                x as f32,
+                cy as f32,
+                rr as f32,
+                Gfx::argb(ThemeTokens::mix(tk.line, tk.bg, 0.3), 255),
+            );
+            self.gfx.fill_circle_argb(
+                x as f32,
+                cy as f32,
+                (rr - 1) as f32,
+                Gfx::argb(rgb(255, 255, 255), 255),
+            );
+        }
+        let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
+        let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+        draw_text_rect(
+            self.hdc,
+            RectP {
+                left: rc.left + self.p(16),
+                top: rc.top,
+                right: tl - self.p(16),
+                bottom: rc.bottom,
+            },
+            &pct,
+            if hov { tk.text } else { tk.dim },
+            RIGHT_TEXT,
+        );
+    }
+
+    fn wifi_row(&mut self, n: &wifi::Net, note: &str, rc: RectP, hov: bool, foc: bool) {
+        let tk = self.tokens;
+        if foc {
+            self.focus_line(rc);
+        }
+        let mid = (rc.top + rc.bottom) / 2;
+        let top_line = RectP {
+            left: rc.left + self.p(16),
+            top: rc.top + self.p(6),
+            right: rc.right - self.p(120),
+            bottom: mid + self.p(2),
+        };
+        let ssid = format!("{}  ·  {}%", n.ssid, n.quality);
+        let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+        draw_text_rect(
+            self.hdc,
+            top_line,
+            &ssid,
+            if hov { tk.accent } else { tk.text },
+            TEXT_LEFT_ELLIPSIS,
+        );
+        if !note.is_empty() {
+            draw_text_rect(
+                self.hdc,
+                RectP {
+                    left: top_line.left,
+                    top: mid + self.p(2),
+                    right: rc.right - self.p(120),
+                    bottom: rc.bottom - self.p(4),
+                },
+                note,
+                tk.dim,
+                TEXT_LEFT_ELLIPSIS,
+            );
+        }
+        if n.connected {
+            draw_text_rect(
+                self.hdc,
+                RectP {
+                    left: rc.right - self.p(60),
+                    top: rc.top,
+                    right: rc.right - self.p(16),
+                    bottom: rc.bottom,
+                },
+                "\u{2713}",
+                tk.accent,
+                RIGHT_TEXT,
+            );
+        }
+    }
+
+    fn adapter(&mut self, ad: &net::Adapter, open: &bool, rc: RectP, hov: bool, foc: bool) {
+        let tk = self.tokens;
+        if foc {
+            self.focus_line(rc);
+        }
+        let mid = (rc.top + rc.bottom) / 2;
+        let top_line = RectP {
+            left: rc.left + self.p(16),
+            top: rc.top + self.p(6),
+            right: rc.right - self.p(120),
+            bottom: mid + self.p(2),
+        };
+        {
+            let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+            draw_text_rect(
+                self.hdc,
+                top_line,
+                &ad.name,
+                if hov { tk.accent } else { tk.text },
+                TEXT_LEFT_ELLIPSIS,
+            );
+            draw_text_rect(
+                self.hdc,
+                RectP {
+                    left: top_line.left,
+                    top: mid + self.p(2),
+                    right: rc.right - self.p(120),
+                    bottom: rc.bottom - self.p(4),
+                },
+                &ad.summary(),
+                tk.dim,
+                TEXT_LEFT_ELLIPSIS,
+            );
+        }
+        // the state dot: green (online), amber (up, no internet), red (down)
+        let dot = match (ad.up, ad.internet) {
+            (true, Some(false)) => WARN,
+            (true, _) => GOOD,
+            (false, _) => BAD,
+        };
+        let cx = (rc.right - self.p(44) + rc.right - self.p(32)) as f32 / 2.0;
+        let cy = (rc.top + rc.bottom) as f32 / 2.0;
+        self.gfx
+            .fill_circle_argb(cx, cy, self.p(5) as f32, Gfx::argb(dot, 255));
+        if !*open {
+            let r = RectP {
+                left: rc.right - self.p(56) - self.p(210),
+                top: rc.top,
+                right: rc.right - self.p(56),
+                bottom: rc.bottom,
+            };
+            let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+            draw_text_rect(self.hdc, r, &ad.status(), tk.dim, RIGHT_TEXT);
+        }
+        let mark = if *open { "\u{25B4}" } else { "\u{25BE}" };
+        self.value(rc, mark, tk.dim, self.p(28));
+    }
+
+    fn arrange(&mut self, k: u8, rc: RectP) {
+        let tk = self.tokens;
+        let pitch = self.p(ROW_H);
+        let top = rc.top - (k as i32) * pitch;
+        let bx = RECT {
+            left: rc.left + self.p(16),
+            top: top + self.p(10),
+            right: rc.right - self.p(16),
+            bottom: top + self.p(ROW_H * 4) - self.p(10),
+        };
+        let m = arr_map(self.layout, bx);
+        for (idx, mon) in self.layout.iter().enumerate() {
+            let dragging = self.arr.is_some_and(|d| d.idx == idx);
+            let (x, y) = if dragging {
+                let d = self.arr.unwrap();
+                m.dev(d.cur.0, d.cur.1)
+            } else {
+                m.dev(mon.x, mon.y)
+            };
+            let r = RectP {
+                left: x,
+                top: y,
+                right: x + (mon.w as f32 * m.s) as i32,
+                bottom: y + (mon.h as f32 * m.s) as i32,
+            };
+            let selected = !dragging && display::selected_index() == idx;
+            let fill = if dragging || selected {
+                tk.active
+            } else {
+                ThemeTokens::mix(tk.hover, tk.bg, 0.5)
+            };
+            let line = if dragging || selected {
+                tk.accent
+            } else {
+                tk.line
+            };
+            self.gfx.round_box(r, self.rad, fill, line);
+            let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+            draw_text_rect(
+                self.hdc,
+                r,
+                &format!("{}", idx + 1),
+                if dragging { tk.accent } else { tk.text },
+                TEXT_CENTER_ELLIPSIS,
+            );
+        }
+    }
+
+    fn row(&mut self, i: usize, rc: RectP, pitch: i32) {
+        let tk = self.tokens;
+        let card = ThemeTokens::mix(tk.bg, tk.text, 0.04);
+        let standalone = matches!(&self.rows[i], Row::Header(_) | Row::Info(..));
+        let (first, last) = if standalone {
+            (true, true)
+        } else {
+            let mut a = i;
+            while a > 0 && !matches!(&self.rows[a - 1], Row::Header(_) | Row::Info(..)) {
+                a -= 1;
+            }
+            let mut b = i;
+            while b + 1 < self.rows.len()
+                && !matches!(&self.rows[b + 1], Row::Header(_) | Row::Info(..))
+            {
+                b += 1;
+            }
+            (a == i, b == i)
+        };
+        if !matches!(&self.rows[i], Row::Header(_)) {
+            if first {
+                self.cap(rc, card, true);
+            }
+            if last {
+                self.cap(rc, card, false);
+            }
+            if !first && !last {
+                self.gfx.fill(rc, card);
+            }
+            if !last {
+                // the hairline between the rows of one group
+                let sep = RectP {
+                    left: rc.left + self.p(16),
+                    top: rc.bottom - 1,
+                    right: rc.right - self.p(16),
+                    bottom: rc.bottom,
+                };
+                self.gfx.fill(sep, ThemeTokens::mix(tk.line, tk.bg, 0.55));
+            }
+        }
+        match self.rows[i].clone() {
+            Row::Header(s) => {
+                let r = RectP {
+                    left: rc.left + self.p(16),
+                    top: rc.top + self.p(14),
+                    right: rc.right - self.p(16),
+                    bottom: rc.bottom,
+                };
+                let _f = self.fonts.font_for(self.hdc, FontRole::Ui, self.scale);
+                draw_text_rect(self.hdc, r, &s, tk.dim, TEXT_LEFT_ELLIPSIS);
+            }
+            Row::Info(l, v) => {
+                self.label(rc, &l, tk.text);
+                self.value(rc, &v, tk.dim, self.p(300));
+            }
+            Row::Cycle(l, f, op) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &l, tk.text);
+                let mark = if listed(op) { "  \u{25BE}" } else { "" };
+                self.value(
+                    rc,
+                    &format!("{}{}", f(), mark),
+                    if hov { tk.text } else { tk.dim },
+                    self.p(300),
+                );
+            }
+            Row::Toggle {
+                label,
+                key,
+                name,
+                on_when,
+                default,
+            } => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &label, tk.text);
+                let v = wapi::reg_get_dword(RegRoot::Hkcu, key, name).ok().flatten();
+                self.switch(rc, Some(is_on(v, on_when, default)), hov);
+            }
+            Row::Switch(l, f, _) => {
+                let v = f();
+                let (hov, _clk, foc) = self.hit(i, rc, v.is_some());
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &l, if v.is_some() { tk.text } else { tk.dim });
+                self.switch(rc, v, hov);
+            }
+            Row::Tweak(state, spec) => {
+                let (hov, _clk, foc) = self.hit(i, rc, state.is_some());
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label2(rc, &tweak_title(spec), &tweak_desc(spec), tk.text, tk.dim);
+                if state == Some(false) && spec.requires_confirm && self.armed == Some(spec.id) {
+                    self.value(rc, again_text(), BAD, self.p(170));
+                } else {
+                    self.switch(rc, state, hov);
+                }
+            }
+            Row::Item(l, v, _) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &l, if hov { tk.accent } else { tk.text });
+                if self.armed == Some(l.as_str()) {
+                    self.value(rc, again_text(), BAD, self.p(200));
+                } else if !v.is_empty() {
+                    self.value(rc, &v, tk.dim, self.p(260));
+                }
+                self.chevron(rc, "\u{203A}", tk.dim);
+            }
+            Row::Slider(l, src) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label_w(rc, &l, tk.text, self.p(150));
+                self.slider(rc, src, hov);
+            }
+            Row::Arrange(k) => self.arrange(k, rc),
+            Row::Wifi(n, note) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                self.wifi_row(&n, &note, rc, hov, foc);
+            }
+            Row::Adapter(ad, open) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                self.adapter(&ad, &open, rc, hov, foc);
+            }
+            Row::Menu(e) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &e.name, tk.text);
+                self.switch(rc, Some(e.on), hov);
+            }
+            Row::Optional(_, title, picked) => {
+                let (hov, _clk, foc) = self.hit(i, rc, true);
+                if foc {
+                    self.focus_line(rc);
+                }
+                self.label(rc, &title, tk.text);
+                self.switch(rc, Some(picked), hov);
+            }
+        }
+        let _ = pitch;
+    }
+}
+
+/// One sidebar entry: the page's name, accent when it is the open one.
+#[allow(clippy::too_many_arguments)]
+fn nav_row(
+    im: &mut ImState,
+    fonts: &mut DpiFontCache,
+    gfx: &Gfx,
+    hdc: HDC,
+    pages: &[Page],
+    page: usize,
+    tokens: &ThemeTokens,
+    rad: f32,
+    scale: DpiScale,
+    dpi: i32,
+    acts: &mut Vec<Act>,
+    i: usize,
+    rc: RectP,
+) {
+    let sel = i == page;
+    let ord = im.ordinal();
+    let hov = im.hovered(rc);
+    let fill = if sel {
+        tokens.active
+    } else if hov {
+        tokens.hover
+    } else {
+        tokens.bg
+    };
+    gfx.fill_round_argb(rc, rad, Gfx::argb(fill, 255));
+    let color = if sel { tokens.accent } else { tokens.dim };
+    let _f = fonts.font_for(hdc, FontRole::Ui, scale);
+    draw_text_rect(
+        hdc,
+        RectP {
+            left: rc.left + dpi * 14 / 96,
+            top: rc.top,
+            right: rc.right - dpi * 10 / 96,
+            bottom: rc.bottom,
+        },
+        &pages[i].title,
+        color,
+        TEXT_CENTER_ELLIPSIS,
+    );
+    if im.clicked(rc) || im.activated(ord) {
+        im.steal_focus(ord);
+        acts.push(Act::Page(i));
+    }
+}
+
+/// The floating bar at the bottom: a display change to confirm, a prompt, or a status message.
+#[allow(clippy::too_many_arguments)]
+fn draw_bar(
+    im: &mut ImState,
+    fonts: &mut DpiFontCache,
+    gfx: &Gfx,
+    hdc: HDC,
+    rc: RectP,
+    tokens: &ThemeTokens,
+    rad: f32,
+    scale: DpiScale,
+    dpi: i32,
+    prompt: Option<&Prompt>,
+    pending: u32,
+    msg: Option<&str>,
+    busy: bool,
+    edit: &TextInput,
+    acts: &mut Vec<Act>,
+) {
+    let p = |v: i32| v * dpi / 96;
+    let card = ThemeTokens::mix(tokens.bg, tokens.text, 0.05);
+    if let Some(pr) = prompt {
+        gfx.round_box(rc, rad, card, tokens.line);
+        draw_text_rect(
+            hdc,
+            RectP {
+                left: rc.left + p(16),
+                top: rc.top,
+                right: rc.left + p(232),
+                bottom: rc.bottom,
+            },
+            &prompt_label(pr),
+            tokens.text,
+            TEXT_LEFT_ELLIPSIS,
+        );
+        let w = rc.right - rc.left;
+        let field = RectP {
+            left: rc.left + w * 11 / 20,
+            top: rc.top + p(10),
+            right: rc.right - p(12),
+            bottom: rc.bottom - p(10),
+        };
+        gfx.round_box(field, p(6) as f32, tokens.bg, tokens.line);
+        let masked = matches!(pr, Prompt::Key(..) | Prompt::EapPass(..) | Prompt::HotPass);
+        let text = edit.text();
+        let shown = if masked {
+            "\u{2022}".repeat(text.chars().count())
+        } else {
+            text.clone()
+        };
+        draw_text_rect(
+            hdc,
+            RectP {
+                left: field.left + p(8),
+                top: field.top,
+                right: field.right - p(8),
+                bottom: field.bottom,
+            },
+            &shown,
+            tokens.text,
+            TEXT_LEFT_ELLIPSIS,
+        );
+        let cx = field.left + p(8) + edit.caret_x_px(hdc) - edit.scroll_px();
+        let cy = (field.top + field.bottom) / 2;
+        gfx.fill(
+            RectP {
+                left: cx,
+                top: cy - p(9),
+                right: cx + 1,
+                bottom: cy + p(9),
+            },
+            tokens.accent,
+        );
+        drop(text); // the field's text (it may be a password) does not linger
+    } else if pending > 0 {
+        gfx.round_box(rc, rad, tokens.accent, tokens.accent);
+        let msg = tf!("Оставить этот режим? Enter: оставить, Esc или {} с: вернуть", "Keep this mode? Enter keeps it, Esc or {} s goes back", ja: "このモードを維持しますか? Enter で維持、Esc または {} 秒後に元に戻ります", pt: "Manter este modo? Enter mantém, Esc ou {} s volta ao anterior", zh: "保留此模式？按 Enter 保留，按 Esc 或 {} s 后还原", es: "¿Mantener este modo? Enter lo mantiene; Esc o {} s lo revierten", de: "Diesen Modus beibehalten? Enter behält ihn, Esc oder {} s kehrt zurück", fr: "Conserver ce mode ? Entrée pour le garder, Échap ou {} s pour revenir en arrière", tr: "Bu mod kalsın mı? Enter ile onayla; Esc veya {} sn sonra geri döner", tw: "要保留此模式嗎？按 Enter 保留，按 Esc 或等待 {} 秒後還原", pending);
+        draw_text_rect(
+            hdc,
+            RectP {
+                left: rc.left + p(18),
+                top: rc.top,
+                right: rc.right - p(18),
+                bottom: rc.bottom,
+            },
+            &msg,
+            tokens.on_accent,
+            TEXT_LEFT_ELLIPSIS,
+        );
+        let (bw, bh) = (p(104), p(32));
+        let y = (rc.top + rc.bottom - bh) / 2;
+        let cancel = RectP {
+            left: rc.right - p(14) - bw * 2 - p(8),
+            top: y,
+            right: rc.right - p(14) - bw - p(8),
+            bottom: y + bh,
+        };
+        let ok = RectP {
+            left: cancel.right + p(8),
+            top: y,
+            right: cancel.right + p(8) + bw,
+            bottom: y + bh,
+        };
+        chip(
+            im,
+            gfx,
+            fonts,
+            hdc,
+            cancel,
+            t!("Вернуть", "Revert", ja: "元に戻す", pt: "Reverter", zh: "还原", es: "Revertir", de: "Zurück", fr: "Revenir", tr: "Geri al", tw: "還原", ko: "되돌리기"),
+            false,
+            tokens,
+            rad,
+            scale,
+            dpi,
+            acts,
+            Act::Confirm(false),
+        );
+        chip(
+            im,
+            gfx,
+            fonts,
+            hdc,
+            ok,
+            t!("Оставить", "Keep", ja: "維持", pt: "Manter", zh: "保留", es: "Mantener", de: "Behalten", fr: "Conserver", tr: "Koru", tw: "保留", ko: "유지"),
+            true,
+            tokens,
+            rad,
+            scale,
+            dpi,
+            acts,
+            Act::Confirm(true),
+        );
+    } else if let Some(m) = msg.filter(|_| !busy) {
+        gfx.round_box(rc, rad, card, tokens.line);
+        let _f = fonts.font_for(hdc, FontRole::Ui, scale);
+        draw_text_rect(
+            hdc,
+            RectP {
+                left: rc.left + p(16),
+                top: rc.top,
+                right: rc.right - p(16),
+                bottom: rc.bottom,
+            },
+            m,
+            tokens.text,
+            TEXT_LEFT_ELLIPSIS,
+        );
+    }
+}
+
+/// One button of the confirm bar.
+#[allow(clippy::too_many_arguments)]
+fn chip(
+    im: &mut ImState,
+    gfx: &Gfx,
+    fonts: &mut DpiFontCache,
+    hdc: HDC,
+    rc: RectP,
+    label: &str,
+    primary: bool,
+    tokens: &ThemeTokens,
+    rad: f32,
+    scale: DpiScale,
+    dpi: i32,
+    acts: &mut Vec<Act>,
+    act: Act,
+) {
+    let _ = dpi;
+    let ord = im.ordinal();
+    let hov = im.hovered(rc);
+    let fill = if primary {
+        tokens.accent
+    } else if hov {
+        tokens.hover
+    } else {
+        ThemeTokens::mix(tokens.bg, tokens.text, 0.12)
+    };
+    let text = if primary {
+        tokens.on_accent
+    } else {
+        tokens.text
+    };
+    gfx.fill_round_argb(
+        rc,
+        rad.min((rc.bottom - rc.top) as f32 / 2.0),
+        Gfx::argb(fill, 255),
+    );
+    let _f = fonts.font_for(hdc, FontRole::Ui, scale);
+    draw_text_rect(hdc, rc, label, text, TEXT_CENTER_ELLIPSIS);
+    if im.clicked(rc) || im.activated(ord) {
+        im.steal_focus(ord);
+        acts.push(act);
+    }
+}
+
+/// The open drop-down under its row: items, the current one marked, a click outside closes it.
+#[allow(clippy::too_many_arguments)]
+fn draw_pick(
+    im: &mut ImState,
+    fonts: &mut DpiFontCache,
+    gfx: &Gfx,
+    hdc: HDC,
+    pk: &Pick,
+    row_rc: RectP,
+    client: RectP,
+    tokens: &ThemeTokens,
+    rad: f32,
+    scale: DpiScale,
+    dpi: i32,
+    acts: &mut Vec<Act>,
+) {
+    let p = |v: i32| v * dpi / 96;
+    let n = pk.items.len().min(PICK_MAX);
+    let w = p(280).min(row_rc.right - row_rc.left);
+    let h = p(12 + PICK_ROW * n as i32);
+    let down = row_rc.bottom + h + p(12) <= client.bottom || row_rc.top - h < p(12);
+    let top = if down {
+        row_rc.bottom - p(2)
+    } else {
+        row_rc.top - h + p(2)
+    };
+    let left = row_rc.right - w - p(6);
+    let popup = RectP {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    };
+    gfx.round_box(
+        popup,
+        rad,
+        ThemeTokens::mix(tokens.bg, tokens.text, 0.06),
+        tokens.line,
+    );
+    let _f = fonts.font_for(hdc, FontRole::Ui, scale);
+    let mut chosen = None;
+    for j in 0..n {
+        let idx = pk.top + j;
+        let Some(it) = pk.items.get(idx) else { break };
+        let ir = RectP {
+            left: popup.left + p(6),
+            top: popup.top + p(6 + (j as i32) * PICK_ROW),
+            right: popup.right - p(6),
+            bottom: popup.top + p(6 + (j as i32 + 1) * PICK_ROW),
+        };
+        if im.hovered(ir) {
+            gfx.fill_round_argb(ir, p(6) as f32, Gfx::argb(tokens.hover, 255));
+        }
+        let mark = if pk.cur == Some(idx) {
+            "\u{2713}  "
+        } else {
+            ""
+        };
+        let color = if pk.cur == Some(idx) {
+            tokens.accent
+        } else {
+            tokens.text
+        };
+        draw_text_rect(
+            hdc,
+            RectP {
+                left: ir.left + p(10),
+                top: ir.top,
+                right: ir.right - p(10),
+                bottom: ir.bottom,
+            },
+            &format!("{mark}{it}"),
+            color,
+            TEXT_LEFT_ELLIPSIS,
+        );
+        let ord = im.ordinal();
+        if im.clicked(ir) {
+            im.steal_focus(ord);
+            chosen = Some(idx);
+        }
+    }
+    if let Some(idx) = chosen {
+        acts.push(Act::Pick(idx));
+    } else if im.clicked(client) {
+        acts.push(Act::ClosePick); // a click anywhere else only closes the list
+    }
+}
+
+/// What the prompt asks for, in the bar next to its field.
+fn prompt_label(pr: &Prompt) -> String {
+    match pr {
+        Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）", es: "Nombre de red del punto de acceso (hasta 32 bytes)", de: "Netzwerkname des Hotspots (bis zu 32 Byte)", fr: "Nom du réseau du point d’accès (32 octets maximum)", tr: "Erişim noktası ağ adı (en fazla 32 bayt)", tw: "熱點網路名稱（最多 32 位元組）").into(),
+        Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）", es: "Nueva contraseña del punto de acceso (8–63 caracteres ASCII)", de: "Neues Hotspot-Kennwort (8–63 ASCII-Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères ASCII)", tr: "Yeni erişim noktası parolası (8-63 ASCII karakter)", tw: "新熱點密碼（8–63 個 ASCII 字元）").into(),
+        Prompt::Ssid => t!("Имя скрытой сети", "Hidden network name", ja: "非表示のネットワーク名", pt: "Nome da rede oculta", zh: "隐藏网络名称", es: "Nombre de la red oculta", de: "Name des ausgeblendeten Netzwerks", fr: "Nom du réseau masqué", tr: "Gizli ağ adı", tw: "隱藏網路名稱").into(),
+        Prompt::Proxy(false) => t!("Прокси: адрес:порт (пусто: убрать)", "Proxy: host:port (empty: remove)", ja: "プロキシ: ホスト:ポート (空欄で削除)", pt: "Proxy: host:porta (vazio: remover)", zh: "代理：主机:端口（留空：移除）", es: "Proxy: host:puerto (vacío: quitar)", de: "Proxy: Host:Port (leer: entfernen)", fr: "Proxy : hôte :port (vide : supprimer)", tr: "Proxy: sunucu:port (boş bırak: kaldır)", tw: "Proxy：主機:連接埠（留空：移除）").into(),
+        Prompt::Proxy(true) => t!("Адрес скрипта PAC (пусто: убрать)", "PAC script address (empty: remove)", ja: "PAC スクリプトのアドレス (空欄で削除)", pt: "Endereço do script PAC (vazio: remover)", zh: "PAC 脚本地址（留空：移除）", es: "Dirección del script PAC (vacío: quitar)", de: "Adresse des PAC-Skripts (leer: entfernen)", fr: "Adresse du script PAC (vide : supprimer)", tr: "PAC betiği adresi (boş bırak: kaldır)", tw: "PAC 指令碼位址（留空：移除）").into(),
+        Prompt::EapUser(n) => tf!("Имя пользователя для «{}» (домен\\имя)", "User name for \"{}\" (domain\\name)", ja: "「{}」のユーザー名 (ドメイン\\名前)", pt: "Nome de usuário para \"{}\" (domínio\\nome)", zh: "“{}”的用户名（域\\用户名）", es: "Nombre de usuario para «{}» (dominio\\nombre)", de: "Benutzername für „{}“ (Domäne\\Name)", fr: "Nom d’utilisateur pour « {} » (domain\\name)", tr: "\"{}\" için kullanıcı adı (etki alanı\\ad)", tw: "「{}」的使用者名稱（網域\\名稱）", n.ssid),
+        Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
+        Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", es: "Contraseña para «{}» (vacía: red abierta)", de: "Kennwort für „{}“ (leer: offen)", fr: "Mot de passe pour « {} » (vide : réseau ouvert)", tr: "\"{}\" için parola (boş bırak: açık ağ)", tw: "「{}」的密碼（留空：開放式網路）", n.ssid),
+        Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use winrust_common::tweaks::{SPEED_TWEAKS, SystemBackend, TweakSpec};
+    use winrust_common::winapi::RegRoot as RR;
 
     #[test]
     fn toggle_state_follows_value_and_default() {
@@ -2852,23 +3566,111 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_hit_by_position() {
-        assert_eq!(row_at(10, 76, 52, 3), None); // above the first row
-        assert_eq!(row_at(76, 76, 52, 3), Some(0));
-        assert_eq!(row_at(76 + 52 * 2 + 51, 76, 52, 3), Some(2));
-        assert_eq!(row_at(76 + 52 * 3, 76, 52, 3), None); // below the last row
-    }
-
-    #[test]
-    fn short_pages_do_not_scroll_and_long_ones_stop_at_the_end() {
-        assert_eq!(max_scroll(3, 620), 0);
-        assert_eq!(max_scroll(20, 620), ROWS_TOP + ROW_H * 20 + 24 - 620);
-    }
-
-    #[test]
     fn every_page_has_its_keys() {
         assert_eq!(pages().len(), PAGE_KEYS.len());
-        assert_eq!(page_for("ms-settings:network-status"), 3);
+        assert_eq!(page_for("ms-settings:network-status"), NET_PAGE);
+        assert_eq!(page_for("ms-settings:about"), ABOUT_PAGE);
+        assert_eq!(page_for("tweaks"), TWEAKS_PAGE);
+        assert_eq!(page_for("speed"), TWEAKS_PAGE);
+    }
+
+    #[test]
+    fn the_system_page_lists_both_tweak_tables() {
+        let rows = dynamic(TWEAKS_PAGE, &mut None, None).expect("system page rows");
+        let (speed, install, other) = (
+            rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
+            SPEED_TWEAKS.len() + winrust_common::tweaks::INSTALL_TWEAKS.len(),
+            rows.iter().filter(|r| matches!(r, Row::Tweak(..))).count(),
+        );
+        assert_eq!(other, install); // every tweak of both tables has a row
+        assert_eq!(speed, 2); // two section headers
+        // without the journal the switches draw disabled
+        assert!(rows.iter().all(|r| match r {
+            Row::Tweak(state, _) => state.is_none(),
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn the_theme_list_is_the_built_in_toml_themes() {
+        assert_eq!(ALL_THEMES.len(), 4);
+        assert_eq!(ThemeId::parse("floating dock"), Some(ThemeId::FloatingDock));
+        assert_eq!(
+            ThemeId::from_legacy_style("Terminal"),
+            Some(ThemeId::Terminal)
+        );
+        assert_eq!(ThemeId::parse("no such theme"), None);
+    }
+
+    /// A system backend in memory: the journal round trip never touches the real machine.
+    fn rr(r: RR) -> &'static str {
+        match r {
+            RR::Hklm => "HKLM",
+            RR::Hkcu => "HKCU",
+        }
+    }
+
+    #[derive(Default)]
+    struct MockBackend {
+        dword: HashMap<(&'static str, String, String), u32>,
+        sz: HashMap<(&'static str, String, String), String>,
+        svc: HashMap<String, u32>,
+    }
+
+    impl SystemBackend for MockBackend {
+        fn reg_get_dword(&self, r: RR, k: &str, n: &str) -> std::io::Result<Option<u32>> {
+            Ok(self.dword.get(&(rr(r), k.into(), n.into())).copied())
+        }
+        fn reg_set_dword(&mut self, r: RR, k: &str, n: &str, v: u32) -> std::io::Result<()> {
+            self.dword.insert((rr(r), k.into(), n.into()), v);
+            Ok(())
+        }
+        fn reg_get_sz(&self, r: RR, k: &str, n: &str) -> std::io::Result<Option<String>> {
+            Ok(self.sz.get(&(rr(r), k.into(), n.into())).cloned())
+        }
+        fn reg_set_sz(&mut self, r: RR, k: &str, n: &str, v: &str) -> std::io::Result<()> {
+            self.sz.insert((rr(r), k.into(), n.into()), v.into());
+            Ok(())
+        }
+        fn reg_delete_value(&mut self, r: RR, k: &str, n: &str) -> std::io::Result<()> {
+            self.sz.remove(&(rr(r), k.into(), n.into()));
+            self.dword.remove(&(rr(r), k.into(), n.into()));
+            Ok(())
+        }
+        fn service_get_start(&self, n: &str) -> std::io::Result<Option<u32>> {
+            Ok(self.svc.get(n).copied())
+        }
+        fn service_set_start(&mut self, n: &str, t: u32) -> std::io::Result<()> {
+            self.svc.insert(n.into(), t);
+            Ok(())
+        }
+        fn task_is_enabled(&self, _n: &str) -> std::io::Result<Option<bool>> {
+            Ok(None)
+        }
+        fn task_set_enabled(&mut self, _n: &str, _on: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn hosts_get_block(&self, _m: &str) -> std::io::Result<Option<Vec<String>>> {
+            Ok(None)
+        }
+        fn hosts_set_block(&mut self, _m: &str, _l: Option<&[&str]>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_journal_applies_and_reverts_a_tweak_without_the_real_registry() {
+        let dir =
+            std::env::temp_dir().join(format!("winrust-settings-journal-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let mut j = Journal::open(MockBackend::default(), dir.clone()).expect("journal");
+        let spec: &TweakSpec = &SPEED_TWEAKS[0];
+        assert!(!j.is_applied(spec).unwrap());
+        j.apply(spec).expect("apply");
+        assert!(j.is_applied(spec).unwrap());
+        j.revert(spec.id).expect("revert");
+        assert!(!j.is_applied(spec).unwrap());
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
@@ -2900,7 +3702,7 @@ mod tests {
         let (x1, y1) = m.dev(3200, 1080);
         assert!(x0 >= bx.left && y0 >= bx.top && x1 <= bx.right && y1 <= bx.bottom);
         let (bx2, by2) = m.dev(1920, 500);
-        assert!((m.desk(bx2, by2).0 - 1920).abs() <= 8 && (m.desk(bx2, by2).1 - 500).abs() <= 8); // round trip within a few pixels
+        assert!((m.desk(bx2, by2).0 - 1920).abs() <= 8 && (m.desk(bx2, by2).1 - 500).abs() <= 8);
     }
 
     #[test]
@@ -2923,7 +3725,7 @@ mod tests {
                 page_for("ms-settings:display"),
                 page_for("")
             ),
-            (9, 0, 0, 0)
+            (ABOUT_PAGE, 0, 0, 0)
         );
         assert_eq!(
             (
