@@ -1,0 +1,9 @@
+# terminal — WinRust palette, COLORREF values as #RRGGBB hex.
+bg = "#080B09"
+line = "#1E3023"
+hover = "#101C14"
+active = "#16261B"
+accent = "#4ADE80"
+on_accent = "#080B09"
+text = "#CCE8D4"
+dim = "#62846C"

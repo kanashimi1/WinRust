@@ -1,0 +1,9 @@
+# win98 — WinRust palette, COLORREF values as #RRGGBB hex.
+bg = "#C0C0C0"
+line = "#808080"
+hover = "#D4D0C8"
+active = "#A0A0A0"
+accent = "#000080"
+on_accent = "#FFFFFF"
+text = "#000000"
+dim = "#404040"
