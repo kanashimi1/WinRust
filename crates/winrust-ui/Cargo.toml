@@ -6,6 +6,8 @@ license = "MIT OR Apache-2.0"
 
 
 [dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
 smallvec = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

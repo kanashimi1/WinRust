@@ -1,0 +1,9 @@
+# floating-dock — WinRust palette, COLORREF values as #RRGGBB hex.
+bg = "#111219"
+line = "#282A38"
+hover = "#1D1F2A"
+active = "#252836"
+accent = "#7C86FF"
+on_accent = "#111219"
+text = "#F0F1F6"
+dim = "#8A8EA0"

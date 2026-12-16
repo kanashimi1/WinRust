@@ -1,0 +1,9 @@
+# ruby — WinRust palette, COLORREF values as #RRGGBB hex.
+bg = "#1A070D"
+line = "#481624"
+hover = "#2E0D18"
+active = "#3C111F"
+accent = "#E83454"
+on_accent = "#0C0C0C"
+text = "#FCEEF1"
+dim = "#B27E8B"
