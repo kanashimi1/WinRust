@@ -1,6 +1,7 @@
 //! Install logic, shared by the window and the command line so both do exactly the same thing:
 //! process/registry helpers, the embedded payload, and one file per plugin with its install/uninstall pair.
 use crate::*;
+use winrust_common::winapi::{self, RegRoot};
 mod explorer;
 mod journal;
 mod search;
@@ -102,13 +103,20 @@ pub(crate) fn put(src: &Path, dst: &Path) -> Result<(), String> {
     r.map_err(|e| format!("{}: {e}", dst.display()))
 }
 
+/// An HKLM DWORD over common::winapi (the reg.exe query shells are gone); `key` keeps its `HKLM\` spelling.
 pub(crate) fn reg_dword(key: &str, name: &str) -> Option<u32> {
-    i18n::reg::dword(&out("reg", &["query", key, "/v", name]).ok()?)
+    let subkey = key.strip_prefix("HKLM\\").expect("HKLM key");
+    winapi::reg_get_dword(RegRoot::Hklm, subkey, name)
+        .ok()
+        .flatten()
 }
 
-/// A REG_SZ (or any string-like) value as text.
+/// An HKLM REG_SZ (or any string-like) value as text.
 pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
-    i18n::reg::value(&out("reg", &["query", key, "/v", name]).ok()?).map(|(_, d)| d.to_string())
+    let subkey = key.strip_prefix("HKLM\\").expect("HKLM key");
+    winapi::reg_get_sz(RegRoot::Hklm, subkey, name)
+        .ok()
+        .flatten()
 }
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs

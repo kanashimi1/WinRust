@@ -79,7 +79,6 @@ struct Plugin {
     actions: Option<PluginActions>, // (install, uninstall); None = stub
     settings: bool,                 // shows a gear button that opens the plugin's settings panel
     bulk: bool, // visible in the window and eligible for bulk install; false = command line only
-    glyph: &'static str, // Segoe MDL2 Assets icon
 }
 const PLUGINS: &[Plugin] = &[
     Plugin {
@@ -102,7 +101,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((install, uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E721}", // search
     },
     Plugin {
         name: "rtaskmgr-win32",
@@ -124,7 +122,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((tm_install, tm_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E9D9}", // diagnostic
     },
     Plugin {
         name: "topbar",
@@ -146,7 +143,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((bar_install, bar_uninstall)),
         settings: true,
         bulk: true,
-        glyph: "\u{E700}", // menu
     },
     Plugin {
         name: RUST_EXPLORER,
@@ -168,7 +164,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((rx_install, rx_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E8B7}", // folder
     },
     Plugin {
         name: "wiztree",
@@ -190,7 +185,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((wz_install, wz_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{EDA2}", // hard drive
     },
     Plugin {
         name: "photoview",
@@ -212,7 +206,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((pv_install, pv_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E91B}", // picture
     },
     Plugin {
         name: "rust-settings",
@@ -234,7 +227,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((st_install, st_uninstall)),
         settings: false,
         bulk: true,
-        glyph: "\u{E713}", // settings
     },
     Plugin {
         name: "rust-explorer-app",
@@ -255,8 +247,7 @@ const PLUGINS: &[Plugin] = &[
         installed: || files_dir().join(FILES_EXE).is_file(),
         actions: Some((files_install, files_uninstall)),
         settings: false,
-        bulk: false,       // an extra: never part of "express" or "install everything"
-        glyph: "\u{E8B7}", // folder
+        bulk: false, // an extra: never part of "express" or "install everything"
     },
     Plugin {
         name: "wintools",
@@ -277,8 +268,7 @@ const PLUGINS: &[Plugin] = &[
         installed: || wt_dir().join("wintools.exe").is_file(),
         actions: Some((wt_install, wt_uninstall)),
         settings: false,
-        bulk: false,       // new and barely tried: only on request
-        glyph: "\u{E71D}", // apps
+        bulk: false, // new and barely tried: only on request
     },
     Plugin {
         name: "debloat",
@@ -300,7 +290,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((db_install, db_uninstall)),
         settings: false,
         bulk: false, // changes system behaviour: only on request, never as part of "install everything"
-        glyph: "\u{EA18}", // shield
     },
     Plugin {
         name: "purge",
@@ -322,7 +311,6 @@ const PLUGINS: &[Plugin] = &[
         actions: Some((pu_install, pu_uninstall)),
         settings: false,
         bulk: false, // destructive and permanent: only on request, never as part of "install everything"
-        glyph: "\u{E74D}", // delete
     },
 ];
 

@@ -83,12 +83,6 @@ pub(super) fn is_stopped(name: &str) -> Result<bool, String> {
     Ok(settled_status(name)? == ServiceState::Stopped as u32)
 }
 
-pub(super) fn current_state(name: &str) -> Result<ServiceState, String> {
-    let status = settled_status(name)?;
-    ServiceState::from_status(status).ok_or_else(|| tf!("{name}: нельзя сохранить состояние службы (код {status})",
-        "{name}: cannot save the service state (status {status})", es: "{name}: no se puede guardar el estado del servicio (estado {status})", de: "{name}: Der Dienstzustand kann nicht gespeichert werden (Status {status})", fr: "{name} : impossible d’enregistrer l’état du service (état {status})", tr: "{name}: hizmet durumunu kaydedilemiyor (durum {status})", tw: "{name}：無法儲存服務狀態（狀態 {status}）"))
-}
-
 pub(super) fn change_start(name: &str, start: u32) -> Result<(), String> {
     let service = Handle::open(name, SERVICE_CHANGE_CONFIG)?;
     // Keep the SCM's configuration in sync so a restored start mode is usable
