@@ -16,6 +16,7 @@
 #![cfg_attr(windows, allow(clippy::not_unsafe_ptr_arg_deref))]
 
 pub mod dpi;
+pub mod imui;
 #[cfg(windows)]
 pub mod render;
 pub mod text;
@@ -23,3 +24,13 @@ pub mod theme;
 pub mod widgets;
 #[cfg(windows)]
 pub mod window;
+
+/// The recommended import surface for immediate-mode windows.
+pub mod prelude {
+    #[cfg(windows)]
+    pub use crate::imui::ImUi;
+    pub use crate::imui::{ButtonVariant, ImState};
+    #[cfg(windows)]
+    pub use crate::render::gdi::{DoubleBufferedDc, DpiFontCache};
+    pub use crate::theme::{ThemeId, ThemeTokens, rgb};
+}
