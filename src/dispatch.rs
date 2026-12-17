@@ -1,112 +1,54 @@
-//! The multi-call plugin table: which file stem runs what.
+//! The multi-call name table: which file stem runs what.
 //!
 //! `winrust.exe` is one binary for all of them. [`PLUGIN_NAMES`] are the hardlink
 //! alias stems created next to it by [`crate::hardlinks`]; the same table resolves
 //! `argv[1]` dispatch and IFEO redirections (a redirected `taskmgr.exe` arrives as
 //! a quoted path in `argv[1]`, reduced by [`winrust_common::dispatch::strip_ifeo_prefix`]).
+//! Names only here: the run-function wiring lives in the `winrust` bin, so this lib
+//! (and its test harness) never link the plugin libraries.
 
 use std::ffi::OsString;
 
-pub type Run = fn(&[OsString]) -> i32;
-
-pub struct Plugin {
-    pub name: &'static str,
-    pub run: Run,
-    /// GUI plugin: a console-subsystem `winrust.exe` detaches its console for these.
-    pub gui: bool,
-}
-
 /// Dispatch order is also the hardlink alias order (see hardlinks::aliases).
-pub const PLUGINS: &[Plugin] = &[
-    Plugin {
-        name: "topbar",
-        run: topbar::run,
-        gui: true,
-    },
-    Plugin {
-        name: "rtaskmgr-win32",
-        run: rtaskmgr_win32::run,
-        gui: true,
-    },
-    Plugin {
-        name: "taskmgr",
-        run: rtaskmgr_win32::run,
-        gui: true,
-    }, // IFEO redirection stem, no alias
-    Plugin {
-        name: "rs-du",
-        run: rs_du::run,
-        gui: false,
-    },
-    Plugin {
-        name: "rust-explorer",
-        run: rust_explorer::run,
-        gui: true,
-    },
-    Plugin {
-        name: "rs-shell",
-        run: rs_shell::run,
-        gui: true,
-    },
-    Plugin {
-        name: "wiztree",
-        run: wiztree::run,
-        gui: true,
-    },
-    Plugin {
-        name: "photoview",
-        run: photoview::run,
-        gui: true,
-    },
-    Plugin {
-        name: "debloat",
-        run: debloat::run,
-        gui: false,
-    },
-    Plugin {
-        name: "purge",
-        run: purge::run,
-        gui: false,
-    },
-    Plugin {
-        name: "rust-settings",
-        run: rust_settings::run,
-        gui: true,
-    },
-    Plugin {
-        name: "wintools",
-        run: wintools::run,
-        gui: false,
-    },
-    Plugin {
-        name: "rs",
-        run: rs::run,
-        gui: false,
-    },
-    Plugin {
-        name: "rust-search",
-        run: rs::run,
-        gui: false,
-    }, // alias stem for the same service, no extra link
+pub const PLUGIN_NAMES: &[&str] = &[
+    "topbar",
+    "rtaskmgr-win32",
+    "taskmgr", // IFEO redirection stem, no alias
+    "rs-du",
+    "rust-explorer",
+    "rs-shell",
+    "wiztree",
+    "photoview",
+    "debloat",
+    "purge",
+    "rust-settings",
+    "wintools",
+    "rs",
+    "rust-search", // alias stem for the same service, no extra link
 ];
 
-/// Whether the plugin this invocation names is a GUI one (winrust.exe detaches
-/// its console before running those).
-pub fn last_gui(args: &[OsString]) -> bool {
-    let names: Vec<&str> = PLUGINS.iter().map(|p| p.name).collect();
-    match winrust_common::dispatch::match_plugin(&names, args) {
-        Some(i) => PLUGINS[i].gui,
-        None => false,
-    }
+/// GUI plugins: a console-subsystem `winrust.exe` detaches its console for these.
+pub const GUI_PLUGINS: &[&str] = &[
+    "topbar",
+    "rtaskmgr-win32",
+    "taskmgr",
+    "rust-explorer",
+    "rs-shell",
+    "wiztree",
+    "photoview",
+    "rust-settings",
+];
+
+/// The plugin this invocation names (by alias stem, by `argv[1]`, or by an IFEO
+/// path), or `None` when it is the installer's call.
+pub fn resolve(args: &[OsString]) -> Option<&'static str> {
+    let i = winrust_common::dispatch::match_plugin(PLUGIN_NAMES, args)?;
+    Some(PLUGIN_NAMES[i])
 }
 
-/// `Some(exit code)` when this invocation names a plugin (by alias stem, by
-/// `argv[1]`, or by an IFEO path); `None` when it is the installer's call.
-pub fn dispatch(args: &[OsString]) -> Option<i32> {
-    let names: Vec<&str> = PLUGINS.iter().map(|p| p.name).collect();
-    let i = winrust_common::dispatch::match_plugin(&names, args)?;
-    // Plugin args start after the dispatch token; the plugin records them itself.
-    Some((PLUGINS[i].run)(&args[1..]))
+/// Whether the named plugin is a GUI one.
+pub fn is_gui(name: &str) -> bool {
+    GUI_PLUGINS.contains(&name)
 }
 
 #[cfg(test)]
@@ -120,29 +62,41 @@ mod tests {
 
     #[test]
     fn names_are_unique_lowercase_stems() {
-        let mut names: Vec<&str> = PLUGINS.iter().map(|p| p.name).collect();
+        let mut names = PLUGIN_NAMES.to_vec();
         for n in &names {
             assert_eq!(*n, n.to_lowercase(), "table must be lowercase: {n}");
         }
-        let dup = names.iter().filter(|n| **n == "taskmgr").count();
-        assert_eq!(dup, 1);
-        names.sort();
+        names.sort_unstable();
+        let dup = names.len();
         names.dedup();
-        assert_eq!(names.len(), PLUGINS.len());
+        assert_eq!(dup, names.len(), "duplicate name in PLUGIN_NAMES");
     }
 
     #[test]
-    fn dispatch_resolves_stem_argv1_and_ifeo_path() {
-        assert!(dispatch(&[a("topbar")]).is_some());
-        assert!(dispatch(&[a("rs"), a("--scan")]).is_some());
-        assert!(dispatch(&[a("\"C:\\Windows\\System32\\taskmgr.exe\"")]).is_some());
-        assert!(dispatch(&[a("TASKMGR.EXE")]).is_some());
+    fn resolve_hits_stem_argv1_and_ifeo_path() {
+        assert_eq!(resolve(&[a("topbar")]), Some("topbar"));
+        assert_eq!(resolve(&[a("rs"), a("--scan")]), Some("rs"));
+        assert_eq!(
+            resolve(&[a("\"C:\\Windows\\System32\\taskmgr.exe\"")]),
+            Some("taskmgr")
+        );
+        assert_eq!(resolve(&[a("TASKMGR.EXE")]), Some("taskmgr"));
     }
 
     #[test]
-    fn installer_args_do_not_dispatch() {
-        assert!(dispatch(&[a("--install")]).is_none());
-        assert!(dispatch(&[a("--remove"), a("topbar")]).is_none());
-        assert!(dispatch(&[]).is_none());
+    fn installer_args_do_not_resolve() {
+        assert_eq!(resolve(&[a("--install")]), None);
+        assert_eq!(resolve(&[a("--remove"), a("topbar")]), None);
+        assert_eq!(resolve(&[]), None);
+    }
+
+    #[test]
+    fn gui_list_is_a_subset() {
+        for g in GUI_PLUGINS {
+            assert!(
+                PLUGIN_NAMES.contains(g),
+                "GUI plugin {g} missing from PLUGIN_NAMES"
+            );
+        }
     }
 }

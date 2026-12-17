@@ -1,7 +1,7 @@
 # The exes embedded into plugin-launcher.exe: <name in payload\> = <where the build puts it>.
 # The one list for build.rs (what gets embedded) and scripts\build-plugins.ps1 (what gets copied into payload\).
-rs.exe = plugins/rust-search/target/release/rs.exe
-rs-launcher.exe = plugins/rust-search/target/release/rs-launcher.exe
+rs.exe = target/release/rs.exe
+rs-launcher.exe = target/release/rs-launcher.exe
 Task manager.exe = target/release/rtaskmgr-win32.exe
 rs-du.exe = target/release/rs-du.exe
 topbar.exe = target/release/topbar.exe

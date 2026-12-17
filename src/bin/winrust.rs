@@ -9,15 +9,33 @@
 
 use std::ffi::OsString;
 
+fn run_named(name: &str, rest: &[OsString]) -> i32 {
+    match name {
+        "topbar" => topbar::run(rest),
+        "rtaskmgr-win32" | "taskmgr" => rtaskmgr_win32::run(rest),
+        "rs-du" => rs_du::run(rest),
+        "rust-explorer" => rust_explorer::run(rest),
+        "rs-shell" => rs_shell::run(rest),
+        "wiztree" => wiztree::run(rest),
+        "photoview" => photoview::run(rest),
+        "debloat" => debloat::run(rest),
+        "purge" => purge::run(rest),
+        "rust-settings" => rust_settings::run(rest),
+        "wintools" => wintools::run(rest),
+        "rs" | "rust-search" => rs::run(rest),
+        _ => unreachable!("resolve() only returns PLUGIN_NAMES"),
+    }
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if let Some(code) = plugin_launcher::dispatch::dispatch(&args) {
-        if plugin_launcher::dispatch::last_gui(&args) {
+    if let Some(name) = plugin_launcher::dispatch::resolve(&args) {
+        if plugin_launcher::dispatch::is_gui(name) {
             unsafe {
                 windows_sys::Win32::System::Console::FreeConsole();
             }
         }
-        std::process::exit(code);
+        std::process::exit(run_named(name, &args[1..]));
     }
     // installer modes: the wizard window does not want a console, CLI keeps its own
     if args.is_empty() {

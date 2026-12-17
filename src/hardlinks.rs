@@ -9,9 +9,9 @@ use std::path::Path;
 /// Stems that get a hardlink next to the multi-call exe (dispatch.rs order minus
 /// the IFEO/`argv[1]`-only entries, which must not shadow real exes).
 pub fn aliases() -> Vec<&'static str> {
-    crate::dispatch::PLUGINS
+    crate::dispatch::PLUGIN_NAMES
         .iter()
-        .map(|p| p.name)
+        .copied()
         .filter(|n| *n != "taskmgr" && *n != "rust-search")
         .collect()
 }
