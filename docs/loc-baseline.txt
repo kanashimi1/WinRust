@@ -1,9 +1,0 @@
-# Фаза 9.0 — базовый срез до консолидации (снят 2026-12-16, ветка feat/arch-modernization @ e3b89b6+)
-# Методика: tokei в этой среде недоступен; Code = строки без пустых и comment-only строк (grep -vE '^\s*(//|$)') по всем *.rs вне target/.
-baseline_rust_code_lines=41112
-baseline_rust_total_lines=109524
-baseline_files_count=201
-baseline_release_total_bytes=11697152
-# Состав релиза: 14 exe в target/x86_64-pc-windows-gnu/release/ (plugin-launcher, reshell, topbar, rs-du, rs-shell, rs-launcher,
-# rtaskmgr-win32, rust-explorer, rust-settings, winrust-shell, winrust-sign, wintools, wiztree, purge) — 11.7 MB суммарно.
-# Сверка после консолидации (9.5): winrust.exe один + hardlink-алиасы.

@@ -85,6 +85,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target\release\plugin-launcher.exe dist\
+          Copy-Item target\release\winrust.exe dist\WinRust.exe
           Copy-Item target\release\reshell.exe dist\
           Copy-Item target\release\topbar.exe dist\
       - name: "Sign (optional: only when the key secret is present)"
