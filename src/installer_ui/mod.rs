@@ -1,20 +1,21 @@
-//! The window: drawing (GDI+ shapes, GDI text), layout, dialogs and the message loop handler.
+//! The window: one ImUi pass per paint over winrust-ui's renderer, painter-drawn chrome and overlays,
+//! dialogs, and the message-loop handler.
 use crate::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 use winrust_i18n::{tr, tr_fmt};
 use winrust_ui::dpi::{DpiScale, PhysicalPx};
+use winrust_ui::imui::{
+    ButtonVariant, ImState, ImUi, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+};
 use winrust_ui::render::gdi::{
     DoubleBufferedDc, DpiFontCache, FontSelection, Gfx, client_rect, draw_text, fill_solid,
     font_for, frame_solid, select_font, text_width,
 };
-use winrust_ui::widgets::{MouseEv, RectP, VirtualList};
+use winrust_ui::theme::{ThemeId, ThemeTokens};
+use winrust_ui::widgets::{MouseEv, PtP, RectP, VirtualList};
 use winrust_ui::window::{
     MouseInfo, WindowConfig, WindowEvent, WindowHandler, create_window, run_message_loop,
 };
-
-// ---------- drawing ----------
-//
-// One back buffer per paint: GDI+ for the anti-aliased shapes, then GDI (ClearType) for text on top.
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -124,8 +125,9 @@ impl<'a> Painter<'a> {
 
 // layout, logical px: a setup wizard. A dark header with the accent line under it, the steps on the left, one page at a
 // time on the right, the buttons at the bottom right.
-pub(crate) const WIN_W: f32 = 800.0;
-pub(crate) const WIN_H: f32 = 650.0;
+
+const WIN_W: f32 = 800.0;
+const WIN_H: f32 = 700.0;
 const HEAD_H: f32 = 64.0;
 const SIDE_W: f32 = 210.0;
 const PAD: f32 = 32.0;
@@ -133,10 +135,13 @@ const X0: f32 = SIDE_W + PAD; // left edge of the page
 const X1: f32 = WIN_W - PAD; // right edge of the page
 const FOOT_Y: f32 = WIN_H - 68.0; // the footer's hairline
 pub(crate) const BTN_H: f32 = 34.0;
-const BTN_Y: f32 = WIN_H - 50.0;
 pub(crate) const BTN_W: f32 = 130.0;
+const NOTE_Y: f32 = FOOT_Y - 50.0; // status line above the footer
+const PAGE_TOP: f32 = 98.0; // the ImUi pass starts here, under the header
+const ROW_H: f32 = 28.0; // one row of the progress log
 pub(crate) const N_READY: usize = {
-    let (mut n, mut i) = (0, 0);
+    let mut n = 0;
+    let mut i = 0;
     while i < PLUGINS.len() {
         if PLUGINS[i].actions.is_some() && PLUGINS[i].bulk {
             n += 1;
@@ -145,28 +150,6 @@ pub(crate) const N_READY: usize = {
     }
     n
 };
-/// Tools that change system behaviour (debloat) or remove apps for good (purge): their own group, never ticked by default.
-pub(crate) const N_EXTRA: usize = {
-    let (mut n, mut i) = (0, 0);
-    while i < PLUGINS.len() {
-        if PLUGINS[i].actions.is_some() && !PLUGINS[i].bulk {
-            n += 1;
-        }
-        i += 1;
-    }
-    n
-};
-pub(crate) const ROW_H: f32 = 28.0;
-const LIST_TOP: f32 = 180.0; // the custom page's first row
-const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 12.0;
-const EXTRA_TOP: f32 = EXTRA_SEC_Y + 26.0;
-const NOTE_Y: f32 = FOOT_Y - 50.0; // status / the hovered component's description
-const _: () = assert!(
-    EXTRA_TOP + N_EXTRA as f32 * ROW_H <= NOTE_Y,
-    "the custom list runs into the note: make WIN_H taller"
-);
-
-// clickable things
 pub(crate) const ID_MAIN: usize = 0; // the primary button of the page
 pub(crate) const ID_ROLLBACK: usize = 1;
 pub(crate) const ID_OK: usize = 2;
@@ -175,12 +158,12 @@ pub(crate) const ID_SWITCH: usize = 4;
 pub(crate) const ID_GEAR: usize = 5;
 pub(crate) const ID_LANG: usize = 6;
 pub(crate) const ID_SHELL: usize = 7; // settings panel: replace Explorer with rust-explorer
-pub(crate) const ID_ALL: usize = 8; // "select all / none" on the custom page
-pub(crate) const ID_UPDATE: usize = 9; // "update available" link at the bottom of the step list
+pub(crate) const ID_ALL: usize = 8; // select all / none on the custom page
+pub(crate) const ID_UPDATE: usize = 9; // update link in the sidebar
 const ID_BACK: usize = 10;
 const ID_EXPRESS: usize = 11;
 const ID_CUSTOM: usize = 12;
-const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
+const ID_TRY: usize = 13; // try without installing, on the first page, nothing installed yet
 const ID_SAFE: usize = 14;
 const MODE_CARDS: [usize; 3] = [ID_EXPRESS, ID_CUSTOM, ID_SAFE];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
@@ -193,7 +176,6 @@ const ON_ACCENT: u32 = rgb(12, 12, 12); // text and ticks on the accent colour
 /// What the last job did, (plugin, install?, error) in order: the done page lists it.
 pub(crate) static RESULTS: Mutex<Vec<(usize, bool, Option<String>)>> = Mutex::new(Vec::new());
 
-/// Installable components, in install order (topbar comes before rust-explorer, which needs it).
 pub(crate) fn ready() -> impl Iterator<Item = usize> {
     (0..PLUGINS.len()).filter(|&i| PLUGINS[i].actions.is_some() && PLUGINS[i].bulk)
 }
@@ -251,56 +233,6 @@ fn safe_steps() -> (Vec<usize>, bool) {
 /// The running job's steps, (plugin, install?) in order: the progress page reads it.
 pub(crate) static STEPS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
 
-fn primary_box() -> Box4 {
-    [X1 - BTN_W, BTN_Y, X1, BTN_Y + BTN_H]
-}
-
-fn back_box() -> Box4 {
-    let p = primary_box();
-    [p[0] - 10.0 - BTN_W, p[1], p[0] - 10.0, p[3]]
-}
-
-/// "Remove WinRust": plain red text at the bottom left of the first page.
-pub(crate) fn rollback_box(_w: f32) -> Box4 {
-    [X0 - 4.0, BTN_Y, X0 + 170.0, BTN_Y + BTN_H]
-}
-
-/// "Try for 15 minutes": where "Remove WinRust" is once something is installed, a bit wider.
-fn try_box() -> Box4 {
-    [X0 - 4.0, BTN_Y, X0 + 330.0, BTN_Y + BTN_H]
-}
-
-/// The choice cards of the first page, in MODE_CARDS order.
-fn card_box(k: usize) -> Box4 {
-    let t = 206.0 + k as f32 * 104.0;
-    [X0, t, X1, t + 90.0]
-}
-
-/// Row `k` of rows() on the custom page: the first N_READY in the components group, the rest in the extras group.
-pub(crate) fn row_box(k: usize, _w: f32) -> Box4 {
-    let t = if k < N_READY {
-        LIST_TOP + k as f32 * ROW_H
-    } else {
-        EXTRA_TOP + (k - N_READY) as f32 * ROW_H
-    };
-    [X0, t, X1, t + ROW_H]
-}
-
-const NAME_X: f32 = X0 + 54.0; // the name column of a row
-const DESC_X: f32 = X0 + 232.0; // the short description column
-
-/// Settings gear after the name of the plugin that has settings (topbar): (plugin index, box).
-pub(crate) fn gear_box(w: f32) -> Option<(usize, Box4)> {
-    let (k, i) = ready().enumerate().find(|&(_, i)| PLUGINS[i].settings)?;
-    let r = row_box(k, w);
-    Some((i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0]))
-}
-
-/// "Select all / none" at the right end of the components caption.
-pub(crate) fn all_box(_w: f32) -> Box4 {
-    [X1 - 160.0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0]
-}
-
 /// On/off switch inside the settings panel's first row.
 pub(crate) fn switch_box(w: f32) -> Box4 {
     let (d, _, _) = dialog_boxes(w);
@@ -350,7 +282,6 @@ pub(crate) fn dialog_boxes(w: f32) -> (Box4, Box4, Box4) {
     )
 }
 
-/// Pixels per logical px: the screen's DPI, shrunk so the whole window fits the work area (small screens, big DPI).
 pub(crate) fn scale() -> f32 {
     unsafe {
         let dc = GetDC(null_mut());
@@ -365,7 +296,7 @@ pub(crate) fn scale() -> f32 {
     }
 }
 
-/// A button: `kind` 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
+/// A button: kind 0 = primary (accent), 1 = secondary (outlined), 2 = danger (red), 3 = disabled.
 fn button(ui: &Painter, b: Box4, label: impl AsRef<str>, kind: u8, hot: bool) {
     let label = label.as_ref();
     let (fill, line, fg, wt) = match kind {
@@ -409,78 +340,6 @@ fn switch(ui: &Painter, b: Box4, on: bool, dim: bool) {
     );
 }
 
-/// A square check box: accent with a tick when on.
-fn check(ui: &Painter, b: Box4, on: bool, dim: bool) {
-    let c = if dim { lerp(ACCENT, BG, 0.5) } else { ACCENT };
-    if on {
-        ui.round(b, 2.0, c, c);
-        ui.text_in(
-            "\u{E73E}",
-            b,
-            11.0,
-            700,
-            ON_ACCENT,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            winrust_common::style::icon_face(),
-        );
-    } else {
-        ui.round(b, 2.0, BG, if dim { BORDER } else { rgb(120, 120, 120) });
-    }
-}
-
-/// A round option button centred on (x, y).
-fn radio(ui: &Painter, x: f32, y: f32, on: bool) {
-    let r = 9.0;
-    ui.round(
-        [x - r, y - r, x + r, y + r],
-        r,
-        BG,
-        if on { ACCENT } else { rgb(120, 120, 120) },
-    );
-    if on {
-        ui.round([x - 5.0, y - 5.0, x + 5.0, y + 5.0], 5.0, ACCENT, ACCENT);
-    }
-}
-
-/// The coloured glyph of a component.
-fn tile_color(name: &str) -> u32 {
-    match name {
-        "rust-search" => rgb(10, 132, 255),
-        "rtaskmgr-win32" => rgb(48, 209, 88),
-        "topbar" => rgb(94, 92, 230),
-        "rust-explorer" | "rust-explorer-app" => rgb(255, 159, 10),
-        "wiztree" => rgb(191, 90, 242),
-        "photoview" => rgb(255, 55, 95),
-        "wintools" => rgb(48, 176, 199),
-        "debloat" => rgb(100, 210, 255),
-        "purge" => rgb(255, 69, 58),
-        _ => rgb(142, 142, 147),
-    }
-}
-
-/// The page's title and the line under it.
-fn title(ui: &Painter, t: impl AsRef<str>, sub: impl AsRef<str>) {
-    let t = t.as_ref();
-    let sub = sub.as_ref();
-    ui.text(
-        t,
-        [X0, 90.0, X1, 122.0],
-        22.0,
-        600,
-        TEXT,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-    );
-    ui.text(
-        sub,
-        [X0, 122.0, X1, 144.0],
-        13.0,
-        400,
-        DIM,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-    );
-}
-
-/// The status line (the last job's message, a language switch) or `fallback`, wrapped over two lines above the footer.
 fn note(ui: &Painter, fallback: impl AsRef<str>) {
     let fallback = fallback.as_ref();
     let (m, ok) = MSG.lock().unwrap().clone();
@@ -508,818 +367,6 @@ fn names(v: &[usize]) -> String {
         .join(", ")
 }
 
-impl InstallerUi {
-    pub(crate) fn paint(&self, hwnd: HWND, hdc: HDC) {
-        let rc = client_rect(hwnd);
-        let (cw, _ch) = (rc.right, rc.bottom);
-        let mut mem = DoubleBufferedDc::new(hdc, rc, BG);
-        let s = scale();
-        let gfx = Gfx::from_dc(mem.dc());
-        let ui = Painter::new(mem.dc(), gfx.as_ref(), s, &self.fonts);
-        let w = cw as f32 / s;
-        let hover = self.hover;
-        let focus = self.focus;
-        let hot = |id: usize| hover == Some(id) || focus == id;
-        let icons = winrust_common::style::icon_face();
-        let hair = 1.0 / s;
-        let page = self.page;
-        let mode = self.mode;
-
-        // header: the name on the left, the language on the right, the accent line under it
-        ui.shape([0.0, 0.0, w, HEAD_H], 0.0, argb(HEAD, 255));
-        ui.shape([0.0, HEAD_H, w, HEAD_H + 3.0], 0.0, argb(ACCENT, 255));
-        let mark = [PAD - 6.0, 19.0, PAD + 20.0, 45.0];
-        ui.round(mark, 3.0, ACCENT, ACCENT);
-        ui.text(
-            "W",
-            mark,
-            16.0,
-            800,
-            ON_ACCENT,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        ui.text(
-            "WinRust",
-            [PAD + 32.0, 0.0, X1, HEAD_H],
-            20.0,
-            700,
-            TEXT,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let tw = ui.width("WinRust", 20.0, 700);
-        ui.text(
-            tr("Setup"),
-            [PAD + 40.0 + tw, 0.0, X1 - 140.0, HEAD_H],
-            16.0,
-            300,
-            DIM,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let lb = lang_box(w);
-        let open = LANG_OPEN.get().is_some();
-        ui.round(
-            lb,
-            3.0,
-            if hot(ID_LANG) || open {
-                rgb(40, 40, 40)
-            } else {
-                HEAD
-            },
-            if open { ACCENT } else { rgb(70, 70, 70) },
-        );
-        ui.text(
-            i18n::lang().name(),
-            [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]],
-            13.0,
-            400,
-            TEXT,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-        );
-        ui.text_in(
-            if open { "\u{E70E}" } else { "\u{E70D}" },
-            [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]],
-            9.0,
-            400,
-            DIM,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-            icons,
-        );
-
-        // the steps on the left: the current one lit, the done ones ticked
-        ui.shape(
-            [0.0, HEAD_H + 3.0, SIDE_W, WIN_H + 1.0],
-            0.0,
-            argb(SIDE, 255),
-        );
-        let steps_names = [
-            tr("Options"),
-            tr("Components"),
-            tr("Installing"),
-            tr("Finish"),
-        ];
-        for (k, label) in steps_names.iter().enumerate() {
-            let y = 100.0 + k as f32 * 46.0;
-            let cur = k as u8 == page;
-            // Express picks the components itself: that step counts as done once it is past
-            let done = (k as u8) < page;
-            if cur {
-                ui.shape([0.0, y, 4.0, y + 38.0], 0.0, argb(ACCENT, 255));
-                ui.shape([4.0, y, SIDE_W, y + 38.0], 0.0, argb(rgb(34, 34, 34), 255));
-            }
-            let c = [22.0, y + 8.0, 44.0, y + 30.0];
-            if done {
-                ui.round(c, 11.0, ACCENT, ACCENT);
-                ui.text_in(
-                    "\u{E73E}",
-                    c,
-                    10.0,
-                    700,
-                    ON_ACCENT,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    icons,
-                );
-            } else {
-                let line = if cur { ACCENT } else { rgb(80, 80, 80) };
-                ui.round(c, 11.0, SIDE, line);
-                ui.text(
-                    (k + 1).to_string(),
-                    c,
-                    11.0,
-                    600,
-                    if cur { TEXT } else { DIM },
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            let fg = if cur {
-                TEXT
-            } else if done {
-                lerp(TEXT, DIM, 0.3)
-            } else {
-                DIM
-            };
-            ui.text(
-                label,
-                [56.0, y, SIDE_W - 8.0, y + 38.0],
-                13.5,
-                if cur { 600 } else { 400 },
-                fg,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-        }
-        if let Some(v) = update::NEWER.lock().unwrap().clone() {
-            let t = tr_fmt("New version {0} ›", &[("0", &(v).to_string())]);
-            ui.text(
-                &t,
-                update_box(w),
-                12.0,
-                600,
-                if hot(ID_UPDATE) { TEXT } else { ACCENT },
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-        }
-        ui.text(
-            update::current(),
-            [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0],
-            12.0,
-            400,
-            lerp(DIM, SIDE, 0.25),
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        ui.shape([SIDE_W, FOOT_Y, w, FOOT_Y + hair], 0.0, argb(BORDER, 255));
-
-        let n = PLUGINS.len();
-        let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
-        match page {
-            0 => {
-                let sub = if n_inst == 0 {
-                    tr("Choose how to install WinRust.").to_string()
-                } else {
-                    tr_fmt(
-                        "{0} components installed. Choose what to do.",
-                        &[("0", &(n_inst).to_string())],
-                    )
-                };
-                title(&ui, tr("Installation options"), &sub);
-                // the system check
-                let admin = winrust_common::proc::elevated();
-                let checks = [
-                    (
-                        admin,
-                        if admin {
-                            tr("Running as administrator")
-                        } else {
-                            tr("Not an administrator: run the installer as administrator")
-                        },
-                    ),
-                    (
-                        true,
-                        tr("A restore point is made if System Protection is on"),
-                    ),
-                ];
-                for (k, (ok, text)) in checks.iter().enumerate() {
-                    let y = 156.0 + k as f32 * 22.0;
-                    ui.text_in(
-                        if *ok { "\u{E73E}" } else { "\u{E711}" },
-                        [X0, y, X0 + 16.0, y + 20.0],
-                        11.0,
-                        700,
-                        if *ok { ACCENT } else { BAD },
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                        icons,
-                    );
-                    ui.text(
-                        text,
-                        [X0 + 22.0, y, X1, y + 20.0],
-                        12.5,
-                        400,
-                        DIM,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                }
-                let adds = express_adds();
-                let express_text = if adds.is_empty() {
-                    tr("Everything recommended is already there: the installed components are updated from this version, settings are kept.").to_string()
-                } else {
-                    tr_fmt(
-                        "Installs {0}. Explorer and the Windows clean-up are left alone, nothing is removed.",
-                        &[("0", &(names(&adds)).to_string())],
-                    )
-                };
-                let cards = [
-                (tr("Express (recommended)"), express_text),
-                (
-                    tr("Custom (advanced)"),
-                    tr("Pick the components yourself, including the Explorer replacement, the Windows clean-up and removing what is installed.").to_string(),
-                ),
-                (
-                    tr("Safe Mode"),
-                    if ready().any(|i| INSTALLED[i].load(Relaxed) && matches!(PLUGINS[i].name, "rust-search" | "rtaskmgr-win32" | RUST_EXPLORER)) {
-                        tr("Settings, WinRust Disk and Photo Viewer only. Existing replacements stay installed.").to_string()
-                    } else {
-                        tr("Settings, WinRust Disk and Photo Viewer. Keeps Windows Search, Task Manager and Explorer.").to_string()
-                    },
-                ),
-            ];
-                for (k, (&id, (head, text))) in MODE_CARDS.iter().zip(&cards).enumerate() {
-                    let b = card_box(k);
-                    let sel = mode == id;
-                    let h = hot(id);
-                    ui.round(
-                        b,
-                        3.0,
-                        if sel {
-                            lerp(BG, ACCENT, 0.07)
-                        } else if h {
-                            rgb(44, 44, 44)
-                        } else {
-                            PANEL
-                        },
-                        if sel { ACCENT } else { BORDER },
-                    );
-                    radio(&ui, b[0] + 24.0, b[1] + 26.0, sel);
-                    ui.text(
-                        head,
-                        [b[0] + 46.0, b[1] + 14.0, b[2] - 16.0, b[1] + 38.0],
-                        15.0,
-                        600,
-                        TEXT,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                    ui.text(
-                        text,
-                        [b[0] + 46.0, b[1] + 40.0, b[2] - 16.0, b[3] - 8.0],
-                        12.5,
-                        400,
-                        DIM,
-                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-                    );
-                }
-                note(&ui, "");
-                if n_inst == 0 {
-                    ui.text(
-                        tr("Try for 15 minutes without installing"),
-                        try_box(),
-                        13.0,
-                        600,
-                        if hot(ID_TRY) { TEXT } else { ACCENT },
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                if n_inst > 0 {
-                    let rb = rollback_box(w);
-                    ui.text(
-                        tr("Remove WinRust"),
-                        rb,
-                        13.0,
-                        400,
-                        if hot(ID_ROLLBACK) {
-                            lerp(BAD, TEXT, 0.3)
-                        } else {
-                            BAD
-                        },
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                let update = if mode == ID_SAFE {
-                    safe_steps().1
-                } else {
-                    adds.is_empty() && n_inst > 0
-                };
-                let label = if mode == ID_CUSTOM {
-                    tr("Next")
-                } else if update {
-                    tr("Update")
-                } else {
-                    tr("Install")
-                };
-                button(&ui, primary_box(), label, 0, hot(ID_MAIN));
-            }
-            1 => {
-                title(
-                    &ui,
-                    tr("Custom installation"),
-                    tr(
-                        "Tick what should be installed. Unticking an installed component removes it.",
-                    ),
-                );
-                ui.text(
-                    tr("Components"),
-                    [X0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0],
-                    12.0,
-                    700,
-                    DIM,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                );
-                let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
-                ui.text(
-                    if all_on {
-                        tr("Select none")
-                    } else {
-                        tr("Select all")
-                    },
-                    all_box(w),
-                    12.5,
-                    600,
-                    if hot(ID_ALL) { TEXT } else { ACCENT },
-                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                );
-                if N_EXTRA > 0 {
-                    ui.text(
-                        tr("Extras"),
-                        [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0],
-                        12.0,
-                        700,
-                        DIM,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    ui.text(
-                        tr("Only when you choose"),
-                        [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0],
-                        12.0,
-                        400,
-                        lerp(DIM, BG, 0.3),
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                let (to_rm, to_add) = diff();
-                let gear = gear_box(w);
-                for (k, i) in rows().enumerate() {
-                    let p = &PLUGINS[i];
-                    let r = row_box(k, w);
-                    let mid = (r[1] + r[3]) / 2.0;
-                    if hot(ID_CHECK + i) {
-                        ui.shape(r, 0.0, argb(rgb(44, 44, 44), 255));
-                    }
-                    ui.shape(
-                        [r[0], r[3] - hair, r[2], r[3]],
-                        0.0,
-                        argb(rgb(48, 48, 48), 255),
-                    );
-                    check(
-                        &ui,
-                        [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0],
-                        SELECTED[i].load(Relaxed),
-                        locked(i),
-                    );
-                    ui.text_in(
-                        p.glyph,
-                        [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0],
-                        14.0,
-                        400,
-                        tile_color(p.name),
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        icons,
-                    );
-                    ui.text(
-                        p.name,
-                        [NAME_X, r[1], DESC_X - 34.0, r[3]],
-                        13.5,
-                        600,
-                        TEXT,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                    if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
-                        ui.text_in(
-                            "\u{E713}",
-                            gb,
-                            14.0,
-                            400,
-                            if hot(ID_GEAR) { TEXT } else { DIM },
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                            icons,
-                        );
-                    }
-                    let installed = INSTALLED[i].load(Relaxed);
-                    let status = if to_rm.contains(&i) {
-                        Some((tr("Will be removed"), BAD))
-                    } else if to_add.contains(&i) {
-                        Some((tr("Will be installed"), ACCENT))
-                    } else if installed {
-                        Some((
-                            if p.bulk {
-                                tr("Installed")
-                            } else {
-                                tr("Applied")
-                            },
-                            DIM,
-                        ))
-                    } else {
-                        None
-                    };
-                    let mut right = r[2] - 8.0;
-                    if let Some((st, c)) = status {
-                        let sw = ui.width(&st, 12.0, 400);
-                        ui.text(
-                            st,
-                            [right - sw - 2.0, r[1], right, r[3]],
-                            12.0,
-                            400,
-                            c,
-                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                        );
-                        right -= sw + 14.0;
-                    }
-                    let desc = p.desc.get();
-                    let short = desc
-                        .split(". ")
-                        .next()
-                        .unwrap_or(desc)
-                        .trim_end_matches('.');
-                    ui.text(
-                        short,
-                        [DESC_X, r[1], right, r[3]],
-                        12.0,
-                        400,
-                        DIM,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                    );
-                }
-                // the hovered component's full description, else the status line
-                match hover.filter(|&h| h >= ID_CHECK).map(|h| h - ID_CHECK) {
-                    Some(i) => ui.text(
-                        PLUGINS[i].desc.get(),
-                        [X0, NOTE_Y, X1, FOOT_Y - 8.0],
-                        12.0,
-                        400,
-                        DIM,
-                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-                    ),
-                    None => note(&ui, tr("Point at a component to read what it changes.")),
-                }
-                button(&ui, back_box(), tr("Back"), 1, hot(ID_BACK));
-                let (label, kind) = match (to_rm.len(), to_add.len()) {
-                    (0, 0) if n_inst == 0 => (tr("Nothing selected").to_string(), 3),
-                    (0, 0) => (tr("Update").to_string(), 0),
-                    (0, a) => (tr_fmt("Install ({a})", &[("a", &(a).to_string())]), 0),
-                    (r, 0) => (tr_fmt("Remove ({r})", &[("r", &(r).to_string())]), 2),
-                    (r, a) => (
-                        tr_fmt(
-                            "Apply +{a} −{r}",
-                            &[("a", &(a).to_string()), ("r", &(r).to_string())],
-                        ),
-                        0,
-                    ),
-                };
-                button(&ui, primary_box(), &label, kind, hot(ID_MAIN) && kind != 3);
-            }
-            2 => {
-                let all = self.removing_all;
-                title(
-                    &ui,
-                    if all {
-                        tr("Removing WinRust")
-                    } else {
-                        tr("Installing WinRust")
-                    },
-                    tr(
-                        "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.",
-                    ),
-                );
-                let steps = STEPS.lock().unwrap().clone();
-                let job = JOB.load(Relaxed);
-                let pos = steps.iter().position(|&(i, _)| i == job);
-                let total = steps.len().max(1);
-                let bar = [X0, 186.0, X1, 194.0];
-                ui.round(bar, 1.0, rgb(58, 58, 58), rgb(58, 58, 58));
-                let (now_text, frac) = if all || pos.is_none() {
-                    // no steps to count: a segment sweeps along the track
-                    let t = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_millis())
-                        % 1400) as f32
-                        / 1400.0;
-                    let (a, b) = ((-0.3 + 1.3 * t).max(0.0), (1.3 * t).min(1.0));
-                    let bw = bar[2] - bar[0];
-                    ui.round(
-                        [bar[0] + bw * a, bar[1], bar[0] + bw * b, bar[3]],
-                        1.0,
-                        ACCENT,
-                        ACCENT,
-                    );
-                    (
-                        if all {
-                            tr("Bringing the stock Windows parts back…").to_string()
-                        } else {
-                            tr("Preparing and making a restore point…").to_string()
-                        },
-                        None,
-                    )
-                } else {
-                    let q = pos.unwrap_or(0);
-                    let f = (q as f32 + 0.5) / total as f32;
-                    ui.round(
-                        [bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * f, bar[3]],
-                        1.0,
-                        ACCENT,
-                        ACCENT,
-                    );
-                    let (i, install) = steps[q];
-                    let verb = if install {
-                        tr("Installing")
-                    } else {
-                        tr("Removing")
-                    };
-                    (
-                        format!("{verb}: {}  ({} / {total})", PLUGINS[i].name, q + 1),
-                        Some(f),
-                    )
-                };
-                ui.text(
-                    &now_text,
-                    [X0, 160.0, X1 - 60.0, 182.0],
-                    13.0,
-                    400,
-                    TEXT,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                if let Some(f) = frac {
-                    ui.text(
-                        format!("{}%", (f * 100.0) as u32),
-                        [X1 - 60.0, 160.0, X1, 182.0],
-                        13.0,
-                        600,
-                        ACCENT,
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                for (k, &(i, install)) in steps.iter().enumerate() {
-                    let y = 216.0 + k as f32 * 30.0;
-                    let (glyph, gc, word) = match pos {
-                        Some(q) if k < q => (
-                            "\u{E73E}",
-                            ACCENT,
-                            if install { tr("Done") } else { tr("Removed") },
-                        ),
-                        Some(q) if k == q => (
-                            "\u{E768}",
-                            ACCENT,
-                            if install {
-                                tr("Installing…")
-                            } else {
-                                tr("Removing…")
-                            },
-                        ),
-                        _ => ("\u{E915}", rgb(90, 90, 90), tr("Queued")),
-                    };
-                    ui.text_in(
-                        glyph,
-                        [X0, y, X0 + 18.0, y + 24.0],
-                        11.0,
-                        700,
-                        gc,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                        icons,
-                    );
-                    ui.text(
-                        PLUGINS[i].name,
-                        [X0 + 26.0, y, X0 + 260.0, y + 24.0],
-                        13.0,
-                        400,
-                        TEXT,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    ui.text(
-                        word,
-                        [X0 + 260.0, y, X1, y + 24.0],
-                        12.5,
-                        400,
-                        DIM,
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                let _ = n;
-            }
-            _ => {
-                let (msg, ok) = MSG.lock().unwrap().clone();
-                let all = self.removing_all;
-                let results = RESULTS.lock().unwrap().clone();
-                let c = [X0, 92.0, X0 + 44.0, 136.0];
-                let col = if ok { ACCENT } else { BAD };
-                ui.round(c, 22.0, col, col);
-                ui.text_in(
-                    if ok { "\u{E73E}" } else { "\u{E711}" },
-                    c,
-                    18.0,
-                    700,
-                    ON_ACCENT,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    icons,
-                );
-                let head = match (ok, all) {
-                    (true, true) => tr("WinRust has been removed"),
-                    (true, false) => tr("WinRust setup has finished"),
-                    (false, _) => tr("Finished, but not everything worked"),
-                };
-                ui.text(
-                    head,
-                    [c[2] + 16.0, 92.0, X1, 118.0],
-                    21.0,
-                    600,
-                    TEXT,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                let sub = if !ok {
-                    tr(
-                        "The error is shown below. The rest is installed; go back to the options to try again.",
-                    )
-                } else if all {
-                    tr("Windows Search, the stock Task Manager, the taskbar and Explorer are back.")
-                } else {
-                    tr("The components are already running. No restart is needed.")
-                };
-                ui.text(
-                    sub,
-                    [c[2] + 16.0, 118.0, X1, 138.0],
-                    12.5,
-                    400,
-                    DIM,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                if !results.is_empty() {
-                    ui.text(
-                        tr("Component"),
-                        [X0, 166.0, X0 + 260.0, 188.0],
-                        12.0,
-                        700,
-                        DIM,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    ui.text(
-                        tr("Status"),
-                        [X0 + 260.0, 166.0, X1, 188.0],
-                        12.0,
-                        700,
-                        DIM,
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    ui.shape([X0, 190.0, X1, 190.0 + hair], 0.0, argb(BORDER, 255));
-                }
-                for (k, (i, install, err)) in results.iter().enumerate() {
-                    let y = 196.0 + k as f32 * 28.0;
-                    if y + 26.0 > NOTE_Y {
-                        break;
-                    }
-                    ui.text(
-                        PLUGINS[*i].name,
-                        [X0, y, X0 + 260.0, y + 26.0],
-                        13.0,
-                        400,
-                        TEXT,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    let (word, c) = match err {
-                        Some(_) => (tr("Failed"), BAD),
-                        None if *install => (tr("Installed"), ACCENT),
-                        None => (tr("Removed"), DIM),
-                    };
-                    ui.text(
-                        word,
-                        [X0 + 260.0, y, X1, y + 26.0],
-                        13.0,
-                        600,
-                        c,
-                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                }
-                ui.text(
-                    &msg,
-                    [X0, NOTE_Y, X1, FOOT_Y - 8.0],
-                    12.0,
-                    400,
-                    if ok { DIM } else { BAD },
-                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-                );
-                button(&ui, back_box(), tr("Options"), 1, hot(ID_BACK));
-                button(&ui, primary_box(), tr("Close"), 0, hot(ID_MAIN));
-            }
-        }
-
-        // confirmation dialog over the dimmed window
-        let dialog = self
-            .dialog
-            .as_ref()
-            .map(|d| (d.title.clone(), d.text.clone(), d.ok.clone(), d.danger));
-        if let Some((title, text, ok_label, danger)) = dialog {
-            ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-            let (d, cancel, okb) = dialog_boxes(w);
-            ui.round(d, 4.0, PANEL, BORDER);
-            ui.shape(
-                [d[0], d[1], d[2], d[1] + 3.0],
-                0.0,
-                argb(if danger { BAD } else { ACCENT }, 255),
-            );
-            ui.text(
-                &title,
-                [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0],
-                16.0,
-                600,
-                TEXT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            ui.text(
-                &text,
-                [d[0] + 24.0, d[1] + 60.0, d[2] - 24.0, cancel[1] - 14.0],
-                12.5,
-                400,
-                DIM,
-                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
-            );
-            button(&ui, cancel, tr("Cancel"), 1, hot(ID_CANCEL));
-            button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
-        }
-
-        // settings panel of a plugin (topbar: OneDrive switch, which shell)
-        if let Some(i) = self.settings {
-            ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-            let (d, _, closeb) = dialog_boxes(w);
-            ui.round(d, 4.0, PANEL, BORDER);
-            ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
-            ui.text(
-                tr_fmt("{0} settings", &[("0", (PLUGINS[i].name))]),
-                [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0],
-                16.0,
-                600,
-                TEXT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
-            let inner = rgb(56, 56, 56);
-            ui.round(group, 3.0, inner, inner);
-            ui.shape(
-                [
-                    group[0] + 16.0,
-                    group[1] + 64.0,
-                    group[2],
-                    group[1] + 64.0 + hair,
-                ],
-                0.0,
-                argb(rgb(72, 72, 74), 255),
-            );
-            let rows = [
-                (
-                    tr("Hide the OneDrive icon"),
-                    tr("Sync keeps working"),
-                    od_hidden(),
-                    switch_box(w),
-                ),
-                (
-                    tr("Replace Explorer"),
-                    tr("rust-explorer becomes the shell"),
-                    explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)),
-                    shell_switch_box(w),
-                ),
-            ];
-            for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
-                let t = group[1] + k as f32 * 64.0;
-                ui.text(
-                    name,
-                    [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0],
-                    14.0,
-                    500,
-                    TEXT,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                );
-                ui.text(
-                    note,
-                    [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0],
-                    12.0,
-                    400,
-                    DIM,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                switch(&ui, sw, on, false);
-            }
-            button(&ui, closeb, tr("Done"), 0, hot(ID_CANCEL));
-        }
-
-        mem.commit();
-    }
-}
-
-// ---------- window ----------
-
-/// What a confirmed dialog runs.
-#[derive(Clone, Copy)]
 pub(crate) enum Act {
     InstallAll,
     Rollback,
@@ -1332,96 +379,6 @@ pub(crate) struct Dialog {
     act: Act,
 }
 
-/// Clickable thing under the cursor (ID_*). While a panel is up only its buttons count; while a job runs nothing does.
-impl InstallerUi {
-    pub(crate) fn hit(&self, hwnd: HWND, x: i32, y: i32) -> Option<usize> {
-        let s = scale();
-        let w = client_rect(hwnd).right as f32 / s;
-        let inside = |b: Box4| {
-            x >= (b[0] * s) as i32
-                && x <= (b[2] * s) as i32
-                && y >= (b[1] * s) as i32
-                && y <= (b[3] * s) as i32
-        };
-        if self.settings.is_some() {
-            let (_, _, closeb) = dialog_boxes(w);
-            return if inside(switch_box(w)) {
-                Some(ID_SWITCH)
-            } else if inside(shell_switch_box(w)) {
-                Some(ID_SHELL)
-            } else if inside(closeb) {
-                Some(ID_CANCEL)
-            } else {
-                None
-            };
-        }
-        if self.dialog.is_some() {
-            let (_, cancel, ok) = dialog_boxes(w);
-            return if inside(ok) {
-                Some(ID_OK)
-            } else if inside(cancel) {
-                Some(ID_CANCEL)
-            } else {
-                None
-            };
-        }
-        if BUSY.load(Relaxed) {
-            return None;
-        }
-        if inside(lang_box(w)) {
-            return Some(ID_LANG);
-        }
-        if update::NEWER.lock().unwrap().is_some() && inside(update_box(w)) {
-            return Some(ID_UPDATE);
-        }
-        let n_inst = rows().any(|i| INSTALLED[i].load(Relaxed));
-        match self.page {
-            0 => {
-                for (k, &id) in MODE_CARDS.iter().enumerate() {
-                    if inside(card_box(k)) {
-                        return Some(id);
-                    }
-                }
-                if n_inst && inside(rollback_box(w)) {
-                    return Some(ID_ROLLBACK);
-                }
-                if !n_inst && inside(try_box()) {
-                    return Some(ID_TRY);
-                }
-                inside(primary_box()).then_some(ID_MAIN)
-            }
-            1 => {
-                if gear_box(w).is_some_and(|(_, b)| inside(b)) {
-                    return Some(ID_GEAR);
-                }
-                if inside(all_box(w)) {
-                    return Some(ID_ALL);
-                }
-                if let Some(i) = rows()
-                    .enumerate()
-                    .find_map(|(k, i)| inside(row_box(k, w)).then_some(i))
-                {
-                    return Some(ID_CHECK + i);
-                }
-                if inside(back_box()) {
-                    return Some(ID_BACK);
-                }
-                (inside(primary_box()) && !(diff() == (vec![], vec![]) && !n_inst))
-                    .then_some(ID_MAIN)
-            }
-            3 => {
-                if inside(back_box()) {
-                    return Some(ID_BACK);
-                }
-                inside(primary_box()).then_some(ID_MAIN)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Runs `job` off the UI thread; its Ok/Err text becomes the status line and the done page follows. `which` = plugin
-/// index, n = rollback.
 impl InstallerUi {
     pub(crate) fn start(
         &mut self,
@@ -1435,7 +392,6 @@ impl InstallerUi {
         self.removing_all = which == PLUGINS.len();
         RESULTS.lock().unwrap().clear();
         MSG.lock().unwrap().0.clear();
-        self.hover = None;
         self.page = 2;
         unsafe {
             SetTimer(hwnd, 1, 40, None); // the progress page animates while it waits
@@ -1569,7 +525,6 @@ fn locked(i: usize) -> bool {
 impl InstallerUi {
     pub(crate) fn ask(&mut self, hwnd: HWND, d: Dialog) {
         self.dialog = Some(d);
-        self.hover = None;
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
 }
@@ -1577,7 +532,6 @@ impl InstallerUi {
 impl InstallerUi {
     pub(crate) fn close_dialog(&mut self, hwnd: HWND, run: bool) {
         let Some(d) = self.dialog.take() else { return };
-        self.hover = None;
         unsafe { InvalidateRect(hwnd, null(), 0) };
         if !run {
             return;
@@ -1613,7 +567,6 @@ impl InstallerUi {
             } else if id == ID_CANCEL {
                 self.settings = None;
             }
-            self.hover = None;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             return;
         }
@@ -1627,7 +580,6 @@ impl InstallerUi {
         match (self.page, id) {
         (_, ID_LANG) => {
             open_lang_list(hwnd);
-            self.hover = None;
             repaint();
         }
         (_, ID_UPDATE) => {
@@ -1640,7 +592,6 @@ impl InstallerUi {
         (0, ID_MAIN) if self.mode == ID_CUSTOM => {
             MSG.lock().unwrap().0.clear();
             self.page = 1;
-            self.hover = None;
             repaint();
         }
         (0, ID_MAIN) if self.mode == ID_SAFE => {
@@ -1677,12 +628,10 @@ impl InstallerUi {
         }),
         (1, ID_BACK) => {
             self.page = 0;
-            self.hover = None;
             repaint();
         }
         (1, ID_GEAR) => {
             self.settings = PLUGINS.iter().position(|p| p.settings);
-            self.hover = None;
             repaint();
         }
         (1, ID_ALL) => {
@@ -1742,7 +691,6 @@ impl InstallerUi {
             reset_selection();
             MSG.lock().unwrap().0.clear();
             self.page = 0;
-            self.hover = None;
             repaint();
         }
         (3, ID_MAIN) => unsafe {
@@ -1757,6 +705,7 @@ thread_local! { static LANG_OPEN: Cell<Option<HWND>> = const { Cell::new(None) }
 thread_local! { static LANG_PARENT: Cell<Option<HWND>> = const { Cell::new(None) }; } // the window it belongs to
 thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }; }
 thread_local! { static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
+
 const LANG_ANIM_MS: f32 = 160.0;
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
 const LANGS: [i18n::Lang; 12] = [
@@ -2005,6 +954,7 @@ pub(crate) fn lang_changed(hwnd: HWND, written: bool) {
 }
 
 // ---------- async install progress: worker -> mpsc -> WM_APP_PROGRESS -> UI thread ----------
+
 pub(crate) const WM_APP_PROGRESS: u32 = WM_APP + 2;
 
 pub(crate) enum Prog {
@@ -2039,105 +989,877 @@ fn arm_progress_channel() {
 }
 
 // ---------- window state: lives in `GWLP_USERDATA` via winrust-ui (RefCell-protected) ----------
+
+// ---------- window state ----------
+//
+// The ImUi pass owns hover/press/focus bookkeeping (ImState); the overlays (dialog, settings panel)
+// are painted by hand and put their ids into pending, drained into click() after the paint.
+
 pub(crate) struct InstallerUi {
     fonts: DpiFontCache,
-    list: VirtualList, // O(1) window over the custom page's rows
+    list: VirtualList, // O(1) window over the progress log's steps
     page: u8,
     mode: usize,
     removing_all: bool,
-    hover: Option<usize>,
     settings: Option<usize>,
     dialog: Option<Dialog>,
-    focus: usize,
+    state: ImState,
+    pending: Vec<usize>,
+    dialog_ok_focus: bool, // the two dialog buttons' Tab order (they live outside the pass)
+    theme: ThemeTokens,
+    hand: bool, // the cursor was over something clickable at the last paint
 }
-
 impl InstallerUi {
     pub(crate) fn new() -> InstallerUi {
         InstallerUi {
             fonts: DpiFontCache::new(),
-            list: VirtualList::new(rows().count(), ROW_H),
+            list: VirtualList::new(0, ROW_H),
             page: 0,
             mode: ID_EXPRESS,
             removing_all: false,
-            hover: None,
             settings: None,
             dialog: None,
-            focus: ID_MAIN,
+            state: ImState::default(),
+            pending: Vec::new(),
+            dialog_ok_focus: true,
+            theme: ThemeTokens::load(ThemeId::Ruby),
+            hand: false,
         }
     }
 
-    /// Controls that participate in Tab navigation on the current page.
-    fn focus_ids(&self) -> Vec<usize> {
-        if self.dialog.is_some() {
-            return vec![ID_OK, ID_CANCEL];
-        }
-        if self.settings.is_some() {
-            return vec![ID_SHELL, ID_SWITCH, ID_GEAR];
-        }
-        match self.page {
-            0 => {
-                let mut v = vec![ID_LANG];
-                v.extend(MODE_CARDS);
-                if self.mode == ID_CUSTOM {
-                    v.push(ID_BACK);
-                }
-                v.push(ID_MAIN);
-                if self.mode == ID_EXPRESS {
-                    v.push(ID_TRY);
-                }
-                v
-            }
-            1 => vec![ID_ALL, ID_GEAR, ID_LANG, ID_MAIN, ID_BACK],
-            3 => vec![ID_BACK, ID_MAIN],
-            _ => vec![],
-        }
-    }
+    pub(crate) fn paint(&mut self, hwnd: HWND, hdc: HDC) {
+        let _ = &self.dialog_ok_focus;
+        let rc = client_rect(hwnd);
+        let mem = DoubleBufferedDc::new(hdc, rc, BG);
+        let s = scale();
+        let dpi = DpiScale::new((96.0 * s).round() as u32);
+        let w = rc.right as f32 / s;
+        let page = self.page;
+        let mode = self.mode;
+        let removing_all = self.removing_all;
+        let fresh = !rows().any(|i| INSTALLED[i].load(Relaxed));
+        self.pending.clear();
+        self.hand = false;
 
-    fn cycle_focus(&mut self, back: bool) {
-        let ids = self.focus_ids();
-        if ids.is_empty() {
-            return;
-        }
-        self.focus = match ids.iter().position(|&i| i == self.focus) {
-            Some(p) => ids[(p + if back { ids.len() - 1 } else { 1 }) % ids.len()],
-            None => ids[0],
+        // one ImUi pass over the page area; the chrome and the reserved bands are drawn after it
+        let page_rect = RectP {
+            left: (X0 * s).round() as i32,
+            top: (PAGE_TOP * s).round() as i32,
+            right: (X1 * s).round() as i32,
+            bottom: ((NOTE_Y - 10.0) * s).round() as i32,
         };
-    }
-
-    /// `Space`/`Enter` activate the focused control; destructive confirmations stay click-only.
-    fn activate_focused(&mut self, hwnd: HWND) {
-        let id = self.focus;
-        if self
-            .dialog
-            .as_ref()
-            .is_some_and(|d| d.danger && id == ID_OK)
+        let mut list_rect = page_rect;
         {
-            return;
+            let mut ui = ImUi::begin(
+                &mut self.state,
+                &mem,
+                page_rect,
+                &self.theme,
+                &mut self.fonts,
+                dpi,
+            );
+            let pend = &mut self.pending;
+            match page {
+                0 => page_welcome(&mut ui, pend, mode, fresh),
+                1 => {
+                    let r = page_custom(&mut ui, pend);
+                    list_rect = r;
+                }
+                2 => {
+                    let r = page_progress(
+                        &mut ui,
+                        tr(
+                            "Keep the window open until it finishes. The screen may flicker while Windows parts are swapped.",
+                        ),
+                    );
+                    list_rect = r;
+                }
+                _ => {
+                    let r = page_summary(&mut ui);
+                    list_rect = r;
+                }
+            }
+            ui.end();
         }
-        if self.focus_ids().contains(&id) {
+
+        let gfx = Gfx::from_dc(mem.dc());
+        {
+            let ui = Painter::new(mem.dc(), gfx.as_ref(), s, &self.fonts);
+            let hair = 1.0 / s;
+            let pend = &mut self.pending;
+            paint_chrome(&ui, &mut self.state, pend, s, w, page);
+            paint_bands(&ui, hair, s, page, removing_all, list_rect, &mut self.list);
+            paint_overlays(
+                &ui,
+                &mut self.state,
+                pend,
+                s,
+                w,
+                &self.dialog,
+                self.settings,
+            );
+        }
+
+        // ids the paint queued go through the same handler mouse clicks used
+        for id in std::mem::take(&mut self.pending) {
             self.click(hwnd, id);
         }
     }
+}
 
+fn phys(b: Box4, s: f32) -> RectP {
+    RectP {
+        left: (b[0] * s) as i32,
+        top: (b[1] * s) as i32,
+        right: (b[2] * s) as i32,
+        bottom: (b[3] * s) as i32,
+    }
+}
+
+// header, sidebar, update link: painted chrome whose two interactive spots hit-test through ImState
+fn paint_chrome(
+    ui: &Painter,
+    state: &mut ImState,
+    pend: &mut Vec<usize>,
+    s: f32,
+    w: f32,
+    page: u8,
+) {
+    ui.shape([0.0, 0.0, w, HEAD_H], 0.0, argb(HEAD, 255));
+    ui.shape([0.0, HEAD_H, w, HEAD_H + 3.0], 0.0, argb(ACCENT, 255));
+    let mark = [PAD - 6.0, 19.0, PAD + 20.0, 45.0];
+    ui.round(mark, 3.0, ACCENT, ACCENT);
+    ui.text(
+        "W",
+        mark,
+        16.0,
+        800,
+        ON_ACCENT,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    ui.text(
+        "WinRust",
+        [PAD + 32.0, 0.0, X1, HEAD_H],
+        20.0,
+        700,
+        TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    let tw = ui.width("WinRust", 20.0, 700);
+    ui.text(
+        tr("Setup"),
+        [PAD + 40.0 + tw, 0.0, X1 - 140.0, HEAD_H],
+        16.0,
+        300,
+        DIM,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    let lb = lang_box(w);
+    let open = LANG_OPEN.get().is_some();
+    let lang_hot = state.hovered(phys(lb, s));
+    ui.round(
+        lb,
+        3.0,
+        if lang_hot || open {
+            rgb(40, 40, 40)
+        } else {
+            HEAD
+        },
+        if open { ACCENT } else { rgb(70, 70, 70) },
+    );
+    ui.text(
+        i18n::lang().name(),
+        [lb[0] + 10.0, lb[1], lb[2] - 26.0, lb[3]],
+        13.0,
+        400,
+        TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    ui.text_in(
+        if open { "\u{E70E}" } else { "\u{E70D}" },
+        [lb[2] - 22.0, lb[1], lb[2] - 8.0, lb[3]],
+        9.0,
+        400,
+        DIM,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        winrust_common::style::icon_face(),
+    );
+    if lang_hot && !BUSY.load(Relaxed) && state.clicked(phys(lb, s)) {
+        pend.push(ID_LANG);
+    }
+
+    // the steps on the left: the current one lit, the done ones ticked
+    ui.shape(
+        [0.0, HEAD_H + 3.0, SIDE_W, WIN_H + 1.0],
+        0.0,
+        argb(SIDE, 255),
+    );
+    let steps_names = [
+        tr("Options"),
+        tr("Components"),
+        tr("Installing"),
+        tr("Finish"),
+    ];
+    for (k, label) in steps_names.iter().enumerate() {
+        let y = 100.0 + k as f32 * 46.0;
+        let cur = k as u8 == page;
+        let done = (k as u8) < page;
+        if cur {
+            ui.shape([0.0, y, 4.0, y + 38.0], 0.0, argb(ACCENT, 255));
+            ui.shape([4.0, y, SIDE_W, y + 38.0], 0.0, argb(rgb(34, 34, 34), 255));
+        }
+        let c = [22.0, y + 8.0, 44.0, y + 30.0];
+        if done {
+            ui.round(c, 11.0, ACCENT, ACCENT);
+            ui.text_in(
+                "\u{E73E}",
+                c,
+                10.0,
+                700,
+                ON_ACCENT,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                winrust_common::style::icon_face(),
+            );
+        } else {
+            let line = if cur { ACCENT } else { rgb(80, 80, 80) };
+            ui.round(c, 11.0, SIDE, line);
+            ui.text(
+                (k + 1).to_string(),
+                c,
+                11.0,
+                600,
+                if cur { TEXT } else { DIM },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        let fg = if cur {
+            TEXT
+        } else if done {
+            lerp(TEXT, DIM, 0.3)
+        } else {
+            DIM
+        };
+        ui.text(
+            label,
+            [56.0, y, SIDE_W - 8.0, y + 38.0],
+            13.5,
+            if cur { 600 } else { 400 },
+            fg,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+    }
+    let ub = update_box(w);
+    if let Some(v) = update::NEWER.lock().unwrap().clone() {
+        let t = tr_fmt("New version {0} \u{203A}", &[("0", &(v).to_string())]);
+        let hot = state.hovered(phys(ub, s));
+        ui.text(
+            &t,
+            ub,
+            12.0,
+            600,
+            if hot { TEXT } else { ACCENT },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        if hot && state.clicked(phys(ub, s)) && !BUSY.load(Relaxed) {
+            pend.push(ID_UPDATE);
+        }
+    }
+    ui.text(
+        update::current(),
+        [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0],
+        12.0,
+        400,
+        lerp(DIM, SIDE, 0.25),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    ui.shape(
+        [SIDE_W, FOOT_Y, w, FOOT_Y + 1.0 / s],
+        0.0,
+        argb(BORDER, 255),
+    );
+}
+
+// the reserved bands of each page: the system check, captions, the progress log, results
+#[allow(clippy::too_many_arguments)]
+fn paint_bands(
+    ui: &Painter,
+    hair: f32,
+    s: f32,
+    page: u8,
+    removing_all: bool,
+    list_rect: RectP,
+    list: &mut VirtualList,
+) {
+    let _ = hair;
+    let icons = winrust_common::style::icon_face();
+    match page {
+        0 => {
+            let admin = winrust_common::proc::elevated();
+            let checks = [
+                (
+                    admin,
+                    if admin {
+                        tr("Running as administrator")
+                    } else {
+                        tr("Not an administrator: run the installer as administrator")
+                    },
+                ),
+                (
+                    true,
+                    tr("A restore point is made if System Protection is on"),
+                ),
+            ];
+            for (k, (ok, text)) in checks.iter().enumerate() {
+                let y = PAGE_TOP + 44.0 + k as f32 * 22.0;
+                ui.text_in(
+                    if *ok { "\u{E73E}" } else { "\u{E711}" },
+                    [X0, y, X0 + 16.0, y + 20.0],
+                    11.0,
+                    700,
+                    if *ok { ACCENT } else { BAD },
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    icons,
+                );
+                ui.text(
+                    text,
+                    [X0 + 22.0, y, X1, y + 20.0],
+                    12.5,
+                    400,
+                    DIM,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
+            let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
+            let sub = if n_inst == 0 {
+                tr("Choose how to install WinRust.").to_string()
+            } else {
+                tr_fmt(
+                    "{0} components installed. Choose what to do.",
+                    &[("0", &(n_inst).to_string())],
+                )
+            };
+            ui.text(
+                &sub,
+                [X0, NOTE_Y, X1, FOOT_Y - 8.0],
+                12.0,
+                400,
+                DIM,
+                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+            );
+        }
+        1 => {
+            let caption_y = PAGE_TOP + 42.0 + N_READY as f32 * 36.0 + 2.0;
+            ui.text(
+                tr("Extras"),
+                [X0, caption_y, X1, caption_y + 20.0],
+                12.0,
+                700,
+                DIM,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            ui.text(
+                tr("Only when you choose"),
+                [X0, caption_y, X1, caption_y + 20.0],
+                12.0,
+                400,
+                lerp(DIM, BG, 0.3),
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
+            note(
+                ui,
+                tr("Tick what should be installed. Unticking an installed component removes it."),
+            );
+        }
+        2 => {
+            ui.text(
+                tr("Keep the window open until it finishes. The screen may flicker while Windows parts are swapped."),
+                [X0, PAGE_TOP + 42.0, X1, PAGE_TOP + 62.0],
+                12.5,
+                400,
+                DIM,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            let steps = STEPS.lock().unwrap().clone();
+            let job = JOB.load(Relaxed);
+            let pos = steps.iter().position(|&(i, _)| i == job);
+            let total = steps.len().max(1);
+            let bar = [X0, PAGE_TOP + 96.0, X1, PAGE_TOP + 104.0];
+            ui.round(bar, 1.0, rgb(58, 58, 58), rgb(58, 58, 58));
+            let (now_text, frac) = if removing_all || pos.is_none() {
+                let t = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis())
+                    % 1400) as f32
+                    / 1400.0;
+                let (a, b) = ((-0.3 + 1.3 * t).max(0.0), (1.3 * t).min(1.0));
+                let bw = bar[2] - bar[0];
+                ui.round(
+                    [bar[0] + bw * a, bar[1], bar[0] + bw * b, bar[3]],
+                    1.0,
+                    ACCENT,
+                    ACCENT,
+                );
+                (
+                    if removing_all {
+                        tr("Bringing the stock Windows parts back\u{2026}").to_string()
+                    } else {
+                        tr("Preparing and making a restore point\u{2026}").to_string()
+                    },
+                    None,
+                )
+            } else {
+                let q = pos.unwrap_or(0);
+                let f = (q as f32 + 0.5) / total as f32;
+                ui.round(
+                    [bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * f, bar[3]],
+                    1.0,
+                    ACCENT,
+                    ACCENT,
+                );
+                let (i, install) = steps[q];
+                let verb = if install {
+                    tr("Installing")
+                } else {
+                    tr("Removing")
+                };
+                (
+                    format!("{verb}: {}  ({} / {total})", PLUGINS[i].name, q + 1),
+                    Some(f),
+                )
+            };
+            ui.text(
+                &now_text,
+                [X0, PAGE_TOP + 68.0, X1 - 60.0, PAGE_TOP + 90.0],
+                13.0,
+                400,
+                TEXT,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            if let Some(f) = frac {
+                ui.text(
+                    format!("{}%", (f * 100.0) as u32),
+                    [X1 - 60.0, PAGE_TOP + 68.0, X1, PAGE_TOP + 90.0],
+                    13.0,
+                    600,
+                    ACCENT,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
+            // the progress log: a virtual list inside the pass's remaining rect
+            list.set_count(steps.len());
+            list.set_viewport(
+                PhysicalPx(list_rect.bottom - list_rect.top),
+                DpiScale::new((96.0 * s).round() as u32),
+            );
+            let origin = PtP {
+                x: list_rect.left,
+                y: list_rect.top,
+            };
+            list.paint(origin, list_rect.right - list_rect.left, |k, r| {
+                let (i, install) = steps[k];
+                let y = r.top as f32 / s;
+                let (glyph, gc, word) = match pos {
+                    Some(q) if k < q => (
+                        "\u{E73E}",
+                        ACCENT,
+                        if install { tr("Done") } else { tr("Removed") },
+                    ),
+                    Some(q) if k == q => (
+                        "\u{E768}",
+                        ACCENT,
+                        if install {
+                            tr("Installing\u{2026}")
+                        } else {
+                            tr("Removing\u{2026}")
+                        },
+                    ),
+                    _ => ("\u{E915}", rgb(90, 90, 90), tr("Queued")),
+                };
+                ui.text_in(
+                    glyph,
+                    [X0, y, X0 + 18.0, y + 24.0],
+                    11.0,
+                    700,
+                    gc,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    icons,
+                );
+                ui.text(
+                    PLUGINS[i].name,
+                    [X0 + 26.0, y, X0 + 260.0, y + 24.0],
+                    13.0,
+                    400,
+                    TEXT,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                ui.text(
+                    word,
+                    [X0 + 270.0, y, X1, y + 24.0],
+                    12.0,
+                    400,
+                    DIM,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+            });
+            note(ui, "");
+        }
+        _ => {
+            let (msg, ok) = MSG.lock().unwrap().clone();
+            ui.text(
+                &msg,
+                [X0, PAGE_TOP + 42.0, X1, PAGE_TOP + 88.0],
+                12.5,
+                400,
+                if ok { DIM } else { BAD },
+                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+            );
+            let results = RESULTS.lock().unwrap().clone();
+            let mut y = list_rect.top as f32 / s;
+            for (i, install, err) in &results {
+                if y + 26.0 > NOTE_Y - 10.0 {
+                    break;
+                }
+                ui.text(
+                    PLUGINS[*i].name,
+                    [X0, y, X0 + 260.0, y + 26.0],
+                    13.0,
+                    400,
+                    TEXT,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                let (word, c) = match err {
+                    Some(_) => (tr("Failed"), BAD),
+                    None if *install => (tr("Installed"), ACCENT),
+                    None => (tr("Removed"), DIM),
+                };
+                ui.text(
+                    word,
+                    [X0 + 260.0, y, X1, y + 26.0],
+                    13.0,
+                    600,
+                    c,
+                    DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                );
+                y += 28.0;
+            }
+            note(ui, "");
+        }
+    }
+}
+
+// the dialog and the settings panel: painted by hand, hit-tested through ImState, ids queued
+fn paint_overlays(
+    ui: &Painter,
+    state: &mut ImState,
+    pend: &mut Vec<usize>,
+    s: f32,
+    w: f32,
+    dialog: &Option<Dialog>,
+    settings: Option<usize>,
+) {
+    if let Some(d) = dialog {
+        ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
+        let (d0, cancel, okb) = dialog_boxes(w);
+        ui.round(d0, 4.0, PANEL, BORDER);
+        ui.shape(
+            [d0[0], d0[1], d0[2], d0[1] + 3.0],
+            0.0,
+            argb(if d.danger { BAD } else { ACCENT }, 255),
+        );
+        ui.text(
+            &d.title,
+            [d0[0] + 24.0, d0[1] + 22.0, d0[2] - 24.0, d0[1] + 50.0],
+            16.0,
+            600,
+            TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        ui.text(
+            &d.text,
+            [d0[0] + 24.0, d0[1] + 60.0, d0[2] - 24.0, cancel[1] - 14.0],
+            12.5,
+            400,
+            DIM,
+            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+        );
+        let cancel_hot = state.hovered(phys(cancel, s));
+        let ok_hot = state.hovered(phys(okb, s));
+        button(ui, cancel, tr("Cancel"), 1, cancel_hot);
+        button(ui, okb, &d.ok, if d.danger { 2 } else { 0 }, ok_hot);
+        if state.clicked(phys(cancel, s)) {
+            pend.push(ID_CANCEL);
+        }
+        // a dangerous confirmation stays click-only (mouse-only double protection: see key())
+        if state.clicked(phys(okb, s)) && !d.danger {
+            pend.push(ID_OK);
+        }
+    }
+    if let Some(i) = settings {
+        ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
+        let (d0, _, closeb) = dialog_boxes(w);
+        ui.round(d0, 4.0, PANEL, BORDER);
+        ui.shape([d0[0], d0[1], d0[2], d0[1] + 3.0], 0.0, argb(ACCENT, 255));
+        ui.text(
+            tr_fmt("{0} settings", &[("0", (PLUGINS[i].name))]),
+            [d0[0] + 24.0, d0[1] + 22.0, d0[2] - 24.0, d0[1] + 50.0],
+            16.0,
+            600,
+            TEXT,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let group = [
+            d0[0] + 24.0,
+            d0[1] + 72.0,
+            d0[2] - 24.0,
+            d0[1] + 72.0 + 128.0,
+        ];
+        let inner = rgb(56, 56, 56);
+        ui.round(group, 3.0, inner, inner);
+        ui.shape(
+            [
+                group[0] + 16.0,
+                group[1] + 64.0,
+                group[2],
+                group[1] + 64.0 + 1.0 / s,
+            ],
+            0.0,
+            argb(rgb(72, 72, 74), 255),
+        );
+        switch(ui, switch_box(w), od_hidden(), false);
+        ui.text(
+            tr("Hide the OneDrive icon"),
+            [
+                group[0] + 16.0,
+                group[1] + 20.0,
+                group[2] - 90.0,
+                group[1] + 52.0,
+            ],
+            13.0,
+            400,
+            TEXT,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        let shell_on = explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed));
+        switch(ui, shell_switch_box(w), shell_on, false);
+        ui.text(
+            tr("Replace Explorer with rust-explorer"),
+            [
+                group[0] + 16.0,
+                group[1] + 84.0,
+                group[2] - 90.0,
+                group[1] + 116.0,
+            ],
+            13.0,
+            400,
+            TEXT,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        let close_hot = state.hovered(phys(closeb, s));
+        button(ui, closeb, tr("Done"), 1, close_hot);
+        if state.clicked(phys(switch_box(w), s)) {
+            pend.push(ID_SWITCH);
+        }
+        if state.clicked(phys(shell_switch_box(w), s)) {
+            pend.push(ID_SHELL);
+        }
+        if state.clicked(phys(closeb, s)) {
+            pend.push(ID_CANCEL);
+        }
+    }
+}
+
+// ---------- the four screens, one ImUi pass ----------
+
+fn page_welcome(ui: &mut ImUi, pend: &mut Vec<usize>, mode: usize, fresh: bool) {
+    let title = if fresh {
+        tr("Install WinRust")
+    } else {
+        tr("Update WinRust")
+    };
+    ui.heading(&title);
+    ui.spacer(46.0);
+    let cards = [
+        (tr("Express (recommended)"), express_card_text()),
+        (
+            tr("Custom (advanced)"),
+            tr("Pick the components yourself, including the Explorer replacement, the Windows clean-up and removing what is installed.").to_string(),
+        ),
+        (tr("Safe Mode"), safe_card_text()),
+    ];
+    for (k, (head, text)) in cards.iter().enumerate() {
+        let id = MODE_CARDS[k];
+        let sel = mode == id;
+        let rec = id == ID_EXPRESS && fresh;
+        if ui.card(head, text, sel, rec) {
+            pend.push(id);
+        }
+    }
+    ui.pin_bottom(46.0);
+    ui.row(2, BTN_H, |ui| {
+        if fresh {
+            if ui.button(&tr("Try 15 minutes"), ButtonVariant::Primary) {
+                pend.push(ID_TRY);
+            }
+        } else if ui.button(&tr("Remove WinRust"), ButtonVariant::Danger) {
+            pend.push(ID_ROLLBACK);
+        }
+        let update = if mode == ID_SAFE {
+            safe_steps().1
+        } else {
+            express_adds().is_empty() && !fresh
+        };
+        let label = if mode == ID_CUSTOM {
+            tr("Next").to_string()
+        } else if update {
+            tr("Update").to_string()
+        } else {
+            tr("Install").to_string()
+        };
+        if ui.button(&label, ButtonVariant::Primary) {
+            pend.push(ID_MAIN);
+        }
+    });
+}
+
+fn express_card_text() -> String {
+    let adds = express_adds();
+    if adds.is_empty() {
+        tr("Everything recommended is already there: the installed components are updated from this version, settings are kept.").to_string()
+    } else {
+        tr_fmt(
+            "Installs {0}. Explorer and the Windows clean-up are left alone, nothing is removed.",
+            &[("0", &(names(&adds)).to_string())],
+        )
+    }
+}
+
+fn safe_card_text() -> String {
+    if ready().any(|i| {
+        INSTALLED[i].load(Relaxed)
+            && matches!(
+                PLUGINS[i].name,
+                "rust-search" | "rtaskmgr-win32" | RUST_EXPLORER
+            )
+    }) {
+        tr("Settings, WinRust Disk and Photo Viewer only. Existing replacements stay installed.")
+            .to_string()
+    } else {
+        tr("Settings, WinRust Disk and Photo Viewer. Keeps Windows Search, Task Manager and Explorer.").to_string()
+    }
+}
+
+fn page_custom(ui: &mut ImUi, pend: &mut Vec<usize>) -> RectP {
+    ui.heading(&tr("Custom installation"));
+    for i in ready() {
+        let name = PLUGINS[i].name;
+        let gear = PLUGINS[i].settings;
+        ui.row(2, 28.0, |ui| {
+            let mut on = SELECTED[i].load(Relaxed) || locked(i);
+            if ui.toggle(name, "", &mut on) {
+                if locked(i) {
+                    SELECTED[i].store(true, Relaxed);
+                } else {
+                    SELECTED[i].store(on, Relaxed);
+                    pend.push(ID_CHECK + i);
+                }
+            }
+            if gear && ui.button(&tr("Settings"), ButtonVariant::Primary) {
+                pend.push(ID_GEAR);
+            }
+        });
+    }
+    ui.spacer(24.0);
+    for i in extras() {
+        let name = PLUGINS[i].name;
+        ui.row(1, 28.0, |ui| {
+            let mut on = SELECTED[i].load(Relaxed) || locked(i);
+            if ui.toggle(name, "", &mut on) {
+                if locked(i) {
+                    SELECTED[i].store(true, Relaxed);
+                } else {
+                    SELECTED[i].store(on, Relaxed);
+                    pend.push(ID_CHECK + i);
+                }
+            }
+        });
+    }
+    ui.pin_bottom(46.0);
+    ui.row(3, BTN_H, |ui| {
+        let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
+        let mut all = all_on;
+        let all_label = if all_on {
+            tr("Select none")
+        } else {
+            tr("Select all")
+        };
+        if ui.toggle(&all_label, "", &mut all) {
+            pend.push(ID_ALL);
+        }
+        if ui.button(&tr("Back"), ButtonVariant::Primary) {
+            pend.push(ID_BACK);
+        }
+        let (to_rm, to_add) = diff();
+        let n_inst = rows().filter(|&i| INSTALLED[i].load(Relaxed)).count();
+        let (label, danger) = match (to_rm.len(), to_add.len()) {
+            (0, 0) if n_inst == 0 => (tr("Nothing selected").to_string(), true),
+            (0, 0) => (tr("Update").to_string(), false),
+            (0, a) => (tr_fmt("Install ({a})", &[("a", &(a).to_string())]), false),
+            (r, 0) => (tr_fmt("Remove ({r})", &[("r", &(r).to_string())]), true),
+            (r, a) => (
+                tr_fmt(
+                    "Apply +{a} \u{2212}{r}",
+                    &[("a", &(a).to_string()), ("r", &(r).to_string())],
+                ),
+                false,
+            ),
+        };
+        let _ = danger;
+        if ui.button(&label, ButtonVariant::Primary) {
+            pend.push(ID_MAIN);
+        }
+    });
+    RectP {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    }
+}
+
+fn page_progress(ui: &mut ImUi, sub: impl AsRef<str>) -> RectP {
+    let all = JOB.load(Relaxed) == PLUGINS.len();
+    let title = if all {
+        tr("Removing WinRust")
+    } else {
+        tr("Installing WinRust")
+    };
+    ui.heading(&title);
+    ui.spacer(22.0);
+    let _ = sub;
+    ui.spacer(28.0);
+    ui.spacer(12.0);
+    ui.remaining_rect()
+}
+
+fn page_summary(ui: &mut ImUi) -> RectP {
+    let (msg, ok) = MSG.lock().unwrap().clone();
+    let title = if ok {
+        tr("Done")
+    } else {
+        tr("Finished with errors")
+    };
+    ui.heading(&title);
+    ui.spacer(46.0);
+    let _ = msg;
+    ui.remaining_rect()
+}
+
+impl InstallerUi {
     fn mouse(&mut self, hwnd: HWND, ev: MouseEv, info: MouseInfo) -> Option<LRESULT> {
+        let lp = (((info.pos.y as u16 as usize) << 16) | (info.pos.x as u16 as usize)) as isize;
         match ev {
-            MouseEv::Move => {
-                let h = self.hit(hwnd, info.pos.x, info.pos.y);
-                if h != self.hover {
-                    self.hover = h;
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                }
-                winrust_ui::window::track_mouse_leave(hwnd);
-                Some(0)
-            }
-            MouseEv::LeftUp => {
-                if let Some(i) = self.hit(hwnd, info.pos.x, info.pos.y) {
-                    self.click(hwnd, i);
-                }
-                Some(0)
-            }
             MouseEv::Wheel { delta } => {
-                if self.page == 1 {
+                if self.page == 2 {
                     self.list.on_wheel(delta);
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                     Some(0)
@@ -2146,15 +1868,27 @@ impl InstallerUi {
                 }
             }
             MouseEv::Leave => {
-                self.hover = None;
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 Some(0)
             }
-            _ => None,
+            ev => {
+                let msg = match ev {
+                    MouseEv::Move => WM_MOUSEMOVE,
+                    MouseEv::LeftDown => WM_LBUTTONDOWN,
+                    _ => WM_LBUTTONUP,
+                };
+                if self.state.on_message(msg, 0, lp) {
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                if ev == MouseEv::Move {
+                    winrust_ui::window::track_mouse_leave(hwnd);
+                }
+                Some(0)
+            }
         }
     }
 
-    /// `Tab`/`Shift+Tab` walk the page's controls; `Esc` closes panels; `Enter` confirms safe dialogs.
+    // Tab walks the pass's widgets (ImState); Esc closes the overlays; Enter confirms safe dialogs
     fn key(&mut self, hwnd: HWND, vk: u16, shift: bool) -> Option<LRESULT> {
         if self.settings.is_some() && vk == VK_ESCAPE {
             self.settings = None;
@@ -2172,25 +1906,18 @@ impl InstallerUi {
                     Some(0)
                 }
                 VK_TAB => {
-                    self.cycle_focus(shift);
+                    self.dialog_ok_focus = !self.dialog_ok_focus;
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                     Some(0)
                 }
                 _ => None,
             }
         } else {
-            match vk {
-                VK_TAB => {
-                    self.cycle_focus(shift);
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                    Some(0)
-                }
-                VK_SPACE | VK_RETURN => {
-                    self.activate_focused(hwnd);
-                    Some(0)
-                }
-                _ => None,
+            self.state.set_shift(shift);
+            if self.state.on_message(WM_KEYDOWN, vk as usize, 0) {
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             }
+            Some(0)
         }
     }
 
@@ -2214,11 +1941,7 @@ impl InstallerUi {
             unsafe {
                 SetCursor(LoadCursorW(
                     std::ptr::null_mut(),
-                    if self.hover.is_some() {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
-                    },
+                    if self.hand { IDC_HAND } else { IDC_ARROW },
                 ));
             }
             return Some(1);
@@ -2249,15 +1972,6 @@ impl InstallerUi {
 
 impl WindowHandler for InstallerUi {
     fn handle(&mut self, event: WindowEvent<'_>, hwnd: HWND) -> Option<LRESULT> {
-        // keep the VirtualList window in sync before any hit-testing or painting
-        if self.page == 1 {
-            let s = scale();
-            self.list.set_count(rows().count());
-            self.list.set_viewport(
-                PhysicalPx(((NOTE_Y - LIST_TOP) * s).round() as i32),
-                DpiScale::new((96.0 * s).round() as u32),
-            );
-        }
         match event {
             WindowEvent::Paint { dc, .. } => {
                 self.paint(hwnd, dc);
@@ -2286,8 +2000,6 @@ impl WindowHandler for InstallerUi {
     }
 }
 
-/// The installer GUI: one DPI-aware window driven by winrust-ui's message loop.
-/// Blocks until the window is closed; returns the process exit code.
 pub(crate) fn run() -> i32 {
     winrust_ui::dpi::init_process_dpi_awareness();
     let s = scale();

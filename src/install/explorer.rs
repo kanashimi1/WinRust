@@ -1,15 +1,19 @@
 //! rust-explorer: the file manager that replaces Explorer as folder handler and (with rs-shell) as the shell.
 use crate::*;
 use windows_sys::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD, RegCloseKey,
-    RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegFlushKey,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
+use winrust_common::tweaks::{
+    SERVICE_START_DEMAND, SERVICE_START_DISABLED, SystemAction, TweakSpec,
+};
+use winrust_common::winapi::{self, RegRoot};
 
 mod dword_snapshot;
 mod service_control;
 mod service_state;
-use dword_snapshot::{Dword, backup_and_set, restore};
-use service_control::{change_start, current_state, ensure_state, is_stopped};
+use dword_snapshot::{Dword, restore};
+use service_control::{change_start, ensure_state, is_stopped};
 use service_state::{ServiceState, restore_start_and_state};
 
 pub(crate) fn rx_dir() -> PathBuf {
@@ -25,19 +29,76 @@ pub(crate) fn rx_dir() -> PathBuf {
 pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const RX_SETUP_PENDING: Dword<'static> = (RX_STATE, "SetupPending");
-const AUTO_RESTART_SHELL: dword_snapshot::OptionalDwordBackup<'static> =
-    dword_snapshot::OptionalDwordBackup {
-        target: (WINLOGON_KEY, "AutoRestartShell"),
-        saved: (RX_STATE, "AutoRestartShell"),
-        absent: (RX_STATE, "AutoRestartShellAbsent"),
-    };
-const MISSING_AUTO_RESTART_BACKUP: Tr = Tr(
-    "нет копии AutoRestartShell: значение оставлено как есть",
-    "no AutoRestartShell backup: the value was left in place",
-    "AutoRestartShell のバックアップがないため、現在の値を維持しました",
-    "não há backup de AutoRestartShell; o valor atual foi mantido",
-    "未备份 AutoRestartShell；已保留当前值",
-);
+const AUTO_RESTART_SHELL: Dword<'static> = (WINLOGON_KEY, "AutoRestartShell");
+const SPLIT_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control";
+const SPLIT_VALUE: &str = "SvcHostSplitThresholdInKB";
+
+// rust-explorer's reversible system changes through common::tweaks (backup.json): the shared INSTALL_TWEAKS
+// table has no entries for them, so the specs are local. The Journal captures each value once, before the
+// first write; launchers older than this keep their baseline in RX_STATE (handled on uninstall).
+fn shell_services_spec() -> &'static TweakSpec {
+    leaked_spec(
+        "install_shell_services",
+        "install.shell.title",
+        "install.shell.desc",
+        || {
+            vec![
+                SystemAction::ServiceStart {
+                    name: "InventorySvc",
+                    start_type: SERVICE_START_DISABLED,
+                },
+                SystemAction::ServiceStart {
+                    name: "DoSvc",
+                    start_type: SERVICE_START_DEMAND,
+                },
+                SystemAction::RegDword {
+                    root: RegRoot::Hklm,
+                    subkey: SPLIT_KEY.strip_prefix("HKLM\\").expect("HKLM subkey"),
+                    name: SPLIT_VALUE,
+                    value: 0x4000000,
+                },
+            ]
+        },
+    )
+}
+
+fn auto_restart_spec() -> &'static TweakSpec {
+    leaked_spec(
+        "install_auto_restart_shell",
+        "install.shell.title",
+        "install.shell.desc",
+        || {
+            vec![SystemAction::RegDword {
+                root: RegRoot::Hklm,
+                subkey: WINLOGON_KEY.strip_prefix("HKLM\\").expect("HKLM subkey"),
+                name: "AutoRestartShell",
+                value: 0,
+            }]
+        },
+    )
+}
+
+/// What launchers older than common::tweaks recorded in RX_STATE: the AutoRestartShell baseline and its absence marker.
+fn legacy_auto_restart_saved() -> Result<bool, String> {
+    Ok(trim_read((RX_STATE, "AutoRestartShell"))?.is_some()
+        || trim_read((RX_STATE, "AutoRestartShellAbsent"))? == Some(1))
+}
+
+fn legacy_restore_auto_restart() -> Result<bool, String> {
+    if restore(
+        AUTO_RESTART_SHELL,
+        (RX_STATE, "AutoRestartShell"),
+        trim_read,
+        trim_write,
+    )? {
+        return Ok(true);
+    }
+    if trim_read((RX_STATE, "AutoRestartShellAbsent"))? == Some(1) {
+        remove_dword(AUTO_RESTART_SHELL)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
 pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
 pub(crate) const RX_FOLDERS: [&str; 3] = [
     r"HKCU\Software\Classes\Directory\shell\open",
@@ -53,14 +114,8 @@ const RX_SVCS: [(&str, u32); 5] = [
     ("cbdhsvc", 4),
     ("DoSvc", 3),
 ];
-const SPLIT_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control";
-const SPLIT_VALUE: &str = "SvcHostSplitThresholdInKB";
-
-fn trim_subkey(key: &str) -> Vec<u16> {
-    wide(
-        key.strip_prefix(r"HKLM\")
-            .expect("service settings live under HKLM"),
-    )
+fn svc_key(name: &str) -> String {
+    format!(r"SYSTEM\\CurrentControlSet\\Services\\{name}")
 }
 
 fn trim_registry_error(key: &str, name: &str, code: u32) -> String {
@@ -71,31 +126,18 @@ fn trim_registry_error(key: &str, name: &str, code: u32) -> String {
 }
 
 fn trim_read((key, name): Dword<'_>) -> Result<Option<u32>, String> {
-    let subkey = trim_subkey(key);
-    let value_name = wide(name);
-    let mut value = 0u32;
-    let mut len = size_of::<u32>() as u32;
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            value_name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&mut value as *mut u32).cast(),
-            &mut len,
-        )
-    };
-    match code {
-        ERROR_SUCCESS if len == size_of::<u32>() as u32 => Ok(Some(value)),
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
-        ERROR_SUCCESS => Err(trim_registry_error(key, name, ERROR_INVALID_DATA)),
-        _ => Err(trim_registry_error(key, name, code)),
-    }
+    let subkey = key
+        .strip_prefix("HKLM\\")
+        .expect("service settings live under HKLM");
+    winapi::reg_get_dword(RegRoot::Hklm, subkey, name)
+        .map_err(|e| trim_registry_error(key, name, e.raw_os_error().unwrap_or(0) as u32))
 }
 
 fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
-    let subkey = trim_subkey(key);
+    let subkey = wide(
+        key.strip_prefix("HKLM\\")
+            .expect("service settings live under HKLM"),
+    );
     let value_name = wide(name);
     let mut handle = null_mut();
     // Open an existing key so a removed service is not recreated during uninstall.
@@ -156,30 +198,6 @@ fn write_service_start(name: &str, start: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
-    let key = svc_key(name);
-    let changed = backup_and_set(
-        (&key, "Start"),
-        (RX_STATE, name),
-        start,
-        trim_read,
-        |address, value| {
-            if address.0 == RX_STATE {
-                return trim_write(address, value);
-            }
-            if saved_service_state(name)?.is_none() {
-                let original = current_state(name)?;
-                trim_write((RX_STATE, &format!("{name}State")), original as u32)?;
-            }
-            write_service_start(name, value)
-        },
-    )?;
-    if changed && start == 4 {
-        ensure_state(name, ServiceState::Stopped)?;
-    }
-    Ok(())
-}
-
 fn restore_service_setting(name: &str) -> Result<bool, String> {
     let Some(start) = trim_read((RX_STATE, name))? else {
         return Ok(false);
@@ -219,39 +237,28 @@ fn apply_service_trim() {
     for name in NO_LONGER_TRIMMED {
         soft(name, restore_service_setting(name).map(|_| ()));
     }
-    for (name, start) in RX_SVCS
-        .into_iter()
-        .filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name))
-    {
-        soft(name, apply_service_setting(name, start));
-    }
+    soft("shell services", journal_apply(shell_services_spec()));
+    // the Journal changes only the start type: stop a freshly disabled service so the change is felt now
     soft(
-        SPLIT_VALUE,
-        backup_and_set(
-            (SPLIT_KEY, SPLIT_VALUE),
-            (RX_STATE, SPLIT_VALUE),
-            0x4000000,
-            trim_read,
-            trim_write,
-        )
-        .map(|_| ()),
+        "InventorySvc",
+        (|| {
+            if !is_stopped("InventorySvc")? {
+                ensure_state("InventorySvc", ServiceState::Stopped)?;
+            }
+            Ok(())
+        })(),
     );
 }
 
-fn restore_service_trim() -> Result<(), String> {
-    let mut restored = false;
+/// `journal_shell`/`journal_services`: the Journal entries that reverted before this ran (no legacy copies).
+fn restore_service_trim(journal_shell: bool, journal_services: bool) -> Result<(), String> {
+    let mut restored = journal_shell || journal_services;
     let mut errors = Vec::new();
+    // everything an older launcher recorded in RX_STATE
     for result in RX_SVCS
         .into_iter()
         .map(|(name, _)| restore_service_setting(name))
-        .chain(std::iter::once_with(|| {
-            restore(
-                (SPLIT_KEY, SPLIT_VALUE),
-                (RX_STATE, SPLIT_VALUE),
-                trim_read,
-                trim_write,
-            )
-        }))
+        .chain(std::iter::once_with(legacy_restore_auto_restart))
     {
         match result {
             Ok(saved) => restored |= saved,
@@ -471,27 +478,14 @@ pub(crate) fn rx_lnk() -> PathBuf {
 }
 
 fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
-    let subkey = trim_subkey(key);
-    let value_name = wide(name);
-    let mut handle = null_mut();
-    let code = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut handle,
-        )
-    };
-    match code {
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(()),
-        ERROR_SUCCESS => {}
-        _ => return Err(trim_registry_error(key, name, code)),
-    }
-    let code = unsafe { RegDeleteValueW(handle, value_name.as_ptr()) };
-    unsafe { RegCloseKey(handle) };
-    if !matches!(code, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
-        return Err(trim_registry_error(key, name, code));
+    let subkey = key
+        .strip_prefix("HKLM\\")
+        .expect("service settings live under HKLM");
+    // A key or value that is already gone is fine: uninstall stays idempotent.
+    match winapi::reg_delete_value(RegRoot::Hklm, subkey, name) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!(r"{key}\{name}: {e}")),
     }
     if trim_read((key, name))?.is_some() {
         return Err(
@@ -504,7 +498,7 @@ fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
 pub(crate) fn rx_installed() -> bool {
     // An interrupted or damaged installation can still have registry changes to undo.
     rx_dir().join("rust-explorer.exe").is_file()
-        || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
+        || matches!(legacy_auto_restart_saved(), Ok(true) | Err(_))
 }
 
 pub(crate) fn rx_install() -> Result<(), String> {
@@ -512,7 +506,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
         return Err(t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", ja: "先に topbar をインストールしてください。ないとエクスプローラーを無効にした後にバーがなくなります", pt: "instale a topbar primeiro: sem ela não haverá barra depois que o Explorer for desativado", zh: "请先安装 topbar：否则禁用 Explorer 后将没有任务栏", es: "instala primero la topbar: sin ella no habrá barra cuando se desactive el Explorador", de: "Installieren Sie zuerst topbar: Ohne topbar gibt es nach dem Deaktivieren des Explorers keine Leiste", fr: "installez d’abord topbar : sans lui, aucune barre ne sera disponible après la désactivation de l’Explorateur", tr: "önce üst çubuğu yükleyin: Bu yükleme olmazsa, Explorer devre dışı bırakıldıktan sonra çubuğa veda etmeniz gerekecek", tw: "請先安裝 topbar：否則停用檔案總管後將沒有工作列").into());
     }
     // An older installation may already have applied the tweaks without saving the originals.
-    let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
+    let has_snapshot = legacy_auto_restart_saved()?;
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
     let first_setup =
         setup_pending || (!rx_dir().join("rust-explorer.exe").is_file() && !has_snapshot);
@@ -550,10 +544,6 @@ pub(crate) fn rx_install() -> Result<(), String> {
                 folder_backup::retarget(&bytes, sid, verb)
                     .map_err(|e| format!("{}: {e}", bak.display()))?;
             }
-        }
-        // Save the baseline after staging the files, immediately before the first shell change.
-        if first_setup && !has_snapshot {
-            AUTO_RESTART_SHELL.capture(trim_read, trim_write)?;
         }
         for k in RX_FOLDERS {
             let key = i18n::reg::for_user(k, sid);
@@ -630,12 +620,12 @@ pub(crate) fn rx_install() -> Result<(), String> {
                 ],
             )?;
         }
-        if first_setup || has_snapshot {
-            trim_write(AUTO_RESTART_SHELL.target, 0)?;
+        if has_snapshot {
+            // an old launcher's baseline lives in RX_STATE: keep writing through it
+            trim_write(AUTO_RESTART_SHELL, 0)?;
         } else {
-            WARN.lock()
-                .unwrap()
-                .push(MISSING_AUTO_RESTART_BACKUP.get().into());
+            // the Journal captures the live baseline once; an update only re-sets the value
+            journal_apply(auto_restart_spec())?;
         }
         if first_setup {
             apply_service_trim();
@@ -663,8 +653,11 @@ pub(crate) fn rx_install() -> Result<(), String> {
 }
 
 pub(crate) fn rx_uninstall() -> Result<(), String> {
-    let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
-    if !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
+    // the Journal entries first: a staged-but-unfinished install may have applied them already
+    let shell_new = journal_revert("install_auto_restart_shell")?;
+    let services_new = journal_revert("install_shell_services")?;
+    let has_snapshot = legacy_auto_restart_saved()?;
+    if !shell_new && !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
         // The installer writes the shell associations only after it captures the baseline.
         let dir = rx_dir();
         match fs::remove_dir_all(&dir) {
@@ -674,18 +667,13 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
         }
         return remove_dword(RX_SETUP_PENDING);
     }
-    if !has_snapshot && !rx_dir().join("rust-explorer.exe").is_file() {
+    if !shell_new && !services_new && !has_snapshot && !rx_dir().join("rust-explorer.exe").is_file()
+    {
         return Ok(());
     }
-    let service_restore = restore_service_trim();
-    // Windows may restart its shell again; our hooks off; then the shell back, unelevated, only if none is running
-    if !AUTO_RESTART_SHELL.restore(trim_read, trim_write, remove_dword)?
-        && rx_dir().join("rust-explorer.exe").is_file()
-    {
-        WARN.lock()
-            .unwrap()
-            .push(MISSING_AUTO_RESTART_BACKUP.get().into());
-    }
+    // the rest of the trim (what older launchers recorded in RX_STATE); the warning when nothing was
+    // saved is raised there
+    let service_restore = restore_service_trim(shell_new, services_new);
     let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
     let _ = run("schtasks", &["/delete", "/tn", "rs-overlay", "/f"]);
     let _ = run("reg", &["delete", RX_SWITCH, "/f"]);

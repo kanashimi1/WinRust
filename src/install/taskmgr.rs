@@ -1,33 +1,42 @@
 //! rtaskmgr-win32: replaces Task Manager through an IFEO Debugger; ships rs-du (disk cleaner) next to it.
 use crate::*;
+use winrust_common::tweaks::{SystemAction, TweakSpec};
+use winrust_common::winapi::{self, RegRoot};
 
-pub(crate) const TM_KEY: &str =
-    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
-
-/// Another replacement's Debugger (Process Explorer's "Replace Task Manager" writes the same value), saved once, put back on uninstall.
-pub(crate) const TM_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rtaskmgr-win32";
+const TM_SUBKEY: &str =
+    r"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe";
+/// Where launchers before common::tweaks saved another replacement's Debugger; still honored on uninstall.
+const TM_STATE_SUB: &str = r"SOFTWARE\plugin-launcher\rtaskmgr-win32";
 
 /// Ours only: a Debugger set by another program is not this plugin.
 pub(crate) fn tm_installed() -> bool {
-    reg_str(TM_KEY, "Debugger").is_some_and(|d| d.to_lowercase().contains("rtaskmgr"))
+    winapi::reg_get_sz(RegRoot::Hklm, TM_SUBKEY, "Debugger")
+        .is_ok_and(|d| d.is_some_and(|d| d.to_lowercase().contains("rtaskmgr")))
 }
 
 pub(crate) fn tm_dir() -> PathBuf {
     program_files().join("rtaskmgr")
 }
 
-// Image File Execution Options "Debugger": Windows starts our exe instead of taskmgr.exe (the system file stays untouched, so this is fully reversible).
+// Image File Execution Options "Debugger": Windows starts our exe instead of taskmgr.exe (the system file stays
+// untouched, so this is fully reversible). The INSTALL_TWEAKS entry points into another folder, so the spec is
+// local; the Journal remembers whatever the Debugger held before us (also another replacement's) and puts it back.
+fn taskmgr_spec() -> &'static TweakSpec {
+    leaked_spec(
+        "install_ifeo_taskmgr",
+        "install.taskmgr.title",
+        "install.taskmgr.desc",
+        || {
+            let debugger = format!(r#""{}""#, tm_dir().join("rtaskmgr-win32.exe").display());
+            vec![SystemAction::IfeoDebugger {
+                exe: "taskmgr.exe",
+                debugger: Box::leak(debugger.into_boxed_str()),
+            }]
+        },
+    )
+}
+
 pub(crate) fn tm_install() -> Result<(), String> {
-    if let Some(old) = reg_str(TM_KEY, "Debugger")
-        .filter(|_| !tm_installed() && reg_str(TM_STATE, "Debugger").is_none())
-    {
-        run(
-            "reg",
-            &[
-                "add", TM_STATE, "/v", "Debugger", "/t", "REG_SZ", "/d", &old, "/f",
-            ],
-        )?;
-    }
     with_payload(&["Task manager.exe", "rs-du.exe", "debloat.exe"], |d| {
         let dst = tm_dir().join("rtaskmgr-win32.exe");
         let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]); // an update: a running exe cannot be overwritten
@@ -50,20 +59,7 @@ pub(crate) fn tm_install() -> Result<(), String> {
             t!("задача rtaskmgr не создана, запуск от администратора будет через UAC", "rtaskmgr task was not created, launching as administrator will go through UAC", ja: "rtaskmgr タスクを作成できませんでした。管理者として起動すると UAC が表示されます", pt: "a tarefa rtaskmgr não foi criada; abrir como administrador passará pelo UAC", zh: "rtaskmgr 计划任务未创建，以管理员身份启动时会经过 UAC", es: "no se creó la tarea rtaskmgr; abrirlo como administrador pasará por el UAC", de: "Die Aufgabe rtaskmgr wurde nicht erstellt, der Start als Administrator läuft über die Benutzerkontensteuerung", fr: "la tâche rtaskmgr n’a pas été créée ; son lancement en tant qu’administrateur passera par l’UAC", tr: "rtaskmgr görevi oluşturulamadı; yönetici olarak açarken UAC devreye girecek", tw: "未建立 rtaskmgr 排程工作，以系統管理員身分啟動時將會經過 UAC 提示"),
             run("powershell", &["-NoProfile", "-Command", &task]),
         );
-        run(
-            "reg",
-            &[
-                "add",
-                TM_KEY,
-                "/v",
-                "Debugger",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &format!("\"{}\"", dst.display()),
-                "/f",
-            ],
-        )
+        journal_apply(taskmgr_spec())
     })
 }
 
@@ -79,18 +75,30 @@ pub(crate) fn tm_uninstall() -> Result<(), String> {
     let _ = fs::remove_file(start_lnk("Task manager"));
     let _ = run("schtasks", &["/delete", "/tn", "rtaskmgr", "/f"]);
     // registry first: with the exe gone, taskmgr.exe would not start at all. Only our value: the key may hold
-    // other IFEO settings (e.g. mitigation policies) that are not ours to remove. The replacement found at install comes back.
-    match reg_str(TM_STATE, "Debugger") {
-        Some(old) => run(
+    // other IFEO settings (e.g. mitigation policies) that are not ours to remove. The replacement found at
+    // install (ours, or another program's that the Journal captured) comes back.
+    if !journal_revert("install_ifeo_taskmgr")? {
+        match winapi::reg_get_sz(RegRoot::Hklm, TM_STATE_SUB, "Debugger")
+            .ok()
+            .flatten()
+        {
+            Some(old) => winapi::reg_set_sz(RegRoot::Hklm, TM_SUBKEY, "Debugger", &old)
+                .map_err(|e| format!("{TM_SUBKEY}: {e}"))?,
+            None if tm_installed() => {
+                winapi::reg_delete_value(RegRoot::Hklm, TM_SUBKEY, "Debugger")
+                    .map_err(|e| format!("{TM_SUBKEY}: {e}"))?
+            }
+            None => {}
+        }
+        let _ = run(
             "reg",
             &[
-                "add", TM_KEY, "/v", "Debugger", "/t", "REG_SZ", "/d", &old, "/f",
+                "delete",
+                r"HKLM\SOFTWARE\plugin-launcher\rtaskmgr-win32",
+                "/f",
             ],
-        )?,
-        None if tm_installed() => run("reg", &["delete", TM_KEY, "/v", "Debugger", "/f"])?,
-        None => {}
+        );
     }
-    let _ = run("reg", &["delete", TM_STATE, "/f"]);
     let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]);
     let _ = fs::remove_file(tm_dir().join("rtaskmgr-win32.exe"));
     cleaner_release(bar_dir().join("topbar.exe").is_file());

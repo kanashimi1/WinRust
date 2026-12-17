@@ -1,5 +1,6 @@
 //! wiztree, photoview, rust-settings, debloat, purge: small stand-alone tools, one exe each in its own Program Files folder.
 use crate::*;
+use winrust_common::winapi::{self, RegRoot};
 
 // ---------- wiztree, photoview, debloat: small stand-alone tools, one exe each in its own Program Files folder ----------
 
@@ -158,6 +159,7 @@ fn wt_redirect() -> Result<(), String> {
     let exe = format!("\"{}\"", wt_dir().join("wintools.exe").display());
     for name in WT_REPLACES {
         let key = ifeo(name);
+        let sub = key.strip_prefix("HKLM\\").expect("HKLM key");
         if reg_str(&key, "Debugger").is_some() && !wt_redirected(&key) {
             soft(
                 name,
@@ -170,41 +172,13 @@ fn wt_redirect() -> Result<(), String> {
         }
         // Windows 11 filters notepad.exe to its Store app, which skips the Debugger above
         if reg_dword(&key, "UseFilter") == Some(1) {
-            run(
-                "reg",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    "WinRustUseFilter",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "1",
-                    "/f",
-                ],
-            )?;
-            run(
-                "reg",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    "UseFilter",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "0",
-                    "/f",
-                ],
-            )?;
+            winapi::reg_set_dword(RegRoot::Hklm, sub, "WinRustUseFilter", 1)
+                .map_err(|e| format!("{key}: {e}"))?;
+            winapi::reg_set_dword(RegRoot::Hklm, sub, "UseFilter", 0)
+                .map_err(|e| format!("{key}: {e}"))?;
         }
-        run(
-            "reg",
-            &[
-                "add", &key, "/v", "Debugger", "/t", "REG_SZ", "/d", &exe, "/f",
-            ],
-        )?;
+        winapi::reg_set_sz(RegRoot::Hklm, sub, "Debugger", &exe)
+            .map_err(|e| format!("{key}: {e}"))?;
     }
     Ok(())
 }
@@ -212,25 +186,18 @@ fn wt_redirect() -> Result<(), String> {
 fn wt_restore() -> Result<(), String> {
     for name in WT_REPLACES {
         let key = ifeo(name);
+        let sub = key.strip_prefix("HKLM\\").expect("HKLM key");
+        let set = |result: std::io::Result<()>| result.map_err(|e| format!("{key}: {e}"));
         if wt_redirected(&key) {
-            run("reg", &["delete", &key, "/v", "Debugger", "/f"])?;
+            set(winapi::reg_delete_value(RegRoot::Hklm, sub, "Debugger"))?;
         }
         if reg_dword(&key, "WinRustUseFilter") == Some(1) {
-            run(
-                "reg",
-                &[
-                    "add",
-                    &key,
-                    "/v",
-                    "UseFilter",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "1",
-                    "/f",
-                ],
-            )?;
-            run("reg", &["delete", &key, "/v", "WinRustUseFilter", "/f"])?;
+            set(winapi::reg_set_dword(RegRoot::Hklm, sub, "UseFilter", 1))?;
+            set(winapi::reg_delete_value(
+                RegRoot::Hklm,
+                sub,
+                "WinRustUseFilter",
+            ))?;
         }
     }
     Ok(())
