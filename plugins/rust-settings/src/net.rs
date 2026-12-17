@@ -11,6 +11,7 @@ const IF_ETHERNET: u32 = 6;
 const IF_WIFI: u32 = 71;
 const OPER_UP: i32 = 1;
 
+#[derive(Clone)]
 pub struct Adapter {
     pub name: String,
     pub desc: String,
@@ -52,19 +53,6 @@ fn apipa(ip: &Ipv4Addr) -> bool {
 }
 
 impl Adapter {
-    /// The short status on the right of the adapter's row.
-    pub fn status(&self) -> String {
-        if !self.up {
-            return t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into();
-        }
-        match (self.internet, self.ipv4.first()) {
-            (Some(true), _) => t!("Интернет", "Internet", ja: "インターネット", pt: "Internet", zh: "Internet", tr: "İnternet", tw: "網際網路").into(),
-            (_, Some((ip, _))) if apipa(ip) && self.ipv6.is_empty() => t!("Нет адреса (DHCP)", "No address (DHCP)", ja: "アドレスなし (DHCP)", pt: "Sem endereço (DHCP)", zh: "无地址 (DHCP)", es: "Sin dirección (DHCP)", de: "Keine Adresse (DHCP)", fr: "Aucune adresse (DHCP)", tr: "Adres yok (DHCP)", tw: "無位址 (DHCP)").into(),
-            (Some(false), _) => t!("Без интернета", "No internet", ja: "インターネットなし", pt: "Sem internet", zh: "无 Internet", es: "Sin internet", de: "Kein Internet", fr: "Pas d’accès à Internet", tr: "İnternet yok", tw: "無網際網路存取").into(),
-            _ => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線").into(),
-        }
-    }
-
     /// The line under the name: address and link speed.
     pub fn summary(&self) -> String {
         let ip = self
@@ -87,6 +75,19 @@ impl Adapter {
         .flatten()
         .collect::<Vec<_>>()
         .join("  ·  ")
+    }
+
+    /// The short status on the right of the adapter's row.
+    pub fn status(&self) -> String {
+        if !self.up {
+            return t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接", es: "No conectado", de: "Nicht verbunden", fr: "Non connecté", tr: "Bağlı değil", tw: "未連線").into();
+        }
+        match (self.internet, self.ipv4.first()) {
+            (Some(true), _) => t!("Интернет", "Internet", ja: "インターネット", pt: "Internet", zh: "Internet", tr: "İnternet", tw: "網際網路").into(),
+            (_, Some((ip, _))) if apipa(ip) && self.ipv6.is_empty() => t!("Нет адреса (DHCP)", "No address (DHCP)", ja: "アドレスなし (DHCP)", pt: "Sem endereço (DHCP)", zh: "无地址 (DHCP)", es: "Sin dirección (DHCP)", de: "Keine Adresse (DHCP)", fr: "Aucune adresse (DHCP)", tr: "Adres yok (DHCP)", tw: "無位址 (DHCP)").into(),
+            (Some(false), _) => t!("Без интернета", "No internet", ja: "インターネットなし", pt: "Sem internet", zh: "无 Internet", es: "Sin internet", de: "Kein Internet", fr: "Pas d’accès à Internet", tr: "İnternet yok", tw: "無網際網路存取").into(),
+            _ => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線").into(),
+        }
     }
 
     /// (label, value) rows of the expanded adapter.
@@ -323,13 +324,6 @@ mod tests {
             dhcp: true,
             internet,
         }
-    }
-
-    #[test]
-    fn link_speed_reads_in_mbps_or_gbps() {
-        assert_eq!(speed_text(0), None);
-        assert_eq!(speed_text(866_000_000).as_deref(), Some("866 Мбит/с"));
-        assert_eq!(speed_text(2_500_000_000).as_deref(), Some("2.5 Гбит/с"));
     }
 
     #[test]

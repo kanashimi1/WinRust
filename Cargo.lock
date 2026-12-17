@@ -624,6 +624,8 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winrust-common",
+ "winrust-i18n",
+ "winrust-ui",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! The parts that used to be links to Windows' Settings: proxy, VPN (Remote Access API), disk cleanup (temp files, recycle bin),
 //! night light and the list of installed programs. Only documented Win32 calls; nothing here runs a shell.
-use crate::sys::{self, wide};
+use crate::sys::{self, subkeys, wide};
 use std::{
     path::Path,
     ptr::{null, null_mut},
@@ -13,8 +13,8 @@ use windows_sys::Win32::{
     Networking::WinInet::{
         INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
     },
-    System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
+use winrust_common::winapi::{self as wapi, RegRoot};
 
 fn utf16(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
@@ -25,11 +25,11 @@ fn utf16(s: &[u16]) -> String {
 pub const INET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
 pub fn proxy_text() -> String {
-    sys::string_long(HKEY_CURRENT_USER, INET, "ProxyServer").filter(|s| !s.is_empty()).unwrap_or_else(|| t!("не задан", "not set", ja: "未設定", pt: "não definido", zh: "未设置", es: "sin configurar", de: "nicht festgelegt", fr: "non défini", tr: "ayarlanmamış", tw: "未設定").into())
+    wapi::reg_get_sz(RegRoot::Hkcu, INET, "ProxyServer").ok().flatten().filter(|s| !s.is_empty()).unwrap_or_else(|| t!("не задан", "not set", ja: "未設定", pt: "não definido", zh: "未设置", es: "sin configurar", de: "nicht festgelegt", fr: "non défini", tr: "ayarlanmamış", tw: "未設定").into())
 }
 
 pub fn pac_text() -> String {
-    sys::string_long(HKEY_CURRENT_USER, INET, "AutoConfigURL").filter(|s| !s.is_empty()).unwrap_or_else(|| t!("не задан", "not set", ja: "未設定", pt: "não definido", zh: "未设置", es: "sin configurar", de: "nicht festgelegt", fr: "non défini", tr: "ayarlanmamış", tw: "未設定").into())
+    wapi::reg_get_sz(RegRoot::Hkcu, INET, "AutoConfigURL").ok().flatten().filter(|s| !s.is_empty()).unwrap_or_else(|| t!("не задан", "not set", ja: "未設定", pt: "não definido", zh: "未设置", es: "sin configurar", de: "nicht festgelegt", fr: "non défini", tr: "ayarlanmamış", tw: "未設定").into())
 }
 
 /// A proxy address as WinINet takes it: `host:port` or `http=h:p;https=h:p`. Empty clears it.
@@ -52,9 +52,15 @@ pub fn valid_pac(s: &str) -> bool {
 
 /// Saves the proxy address (or the script address) and tells running programs to read the settings again.
 pub fn set_proxy(pac: bool, v: &str) -> bool {
-    let ok = sys::set_hkcu_string(INET, if pac { "AutoConfigURL" } else { "ProxyServer" }, v);
+    let ok = wapi::reg_set_sz(
+        RegRoot::Hkcu,
+        INET,
+        if pac { "AutoConfigURL" } else { "ProxyServer" },
+        v,
+    )
+    .is_ok();
     if ok && !pac && !v.is_empty() {
-        sys::set_hkcu_dword(INET, "ProxyEnable", 1);
+        let _ = wapi::reg_set_dword(RegRoot::Hkcu, INET, "ProxyEnable", 1);
     }
     proxy_changed();
     ok
@@ -319,7 +325,10 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const NIGHT_STEPS: [u32; 5] = [0, 5500, 4800, 4200, 3600];
 
 pub fn night_kelvin() -> u32 {
-    sys::dword(HKEY_CURRENT_USER, NIGHT, "Kelvin").unwrap_or(0)
+    wapi::reg_get_dword(RegRoot::Hkcu, NIGHT, "Kelvin")
+        .ok()
+        .flatten()
+        .unwrap_or(0)
 }
 
 pub fn night_text() -> String {
@@ -331,10 +340,11 @@ pub fn night_text() -> String {
 
 /// Switches the filter: the helper starts (and starts with Windows) while it is on, and puts the colours back when it is off.
 pub fn set_night(k: u32) {
-    sys::set_hkcu_dword(NIGHT, "Kelvin", k);
+    let _ = wapi::reg_set_dword(RegRoot::Hkcu, NIGHT, "Kelvin", k);
     if k > 0 {
         if let Ok(exe) = std::env::current_exe() {
-            sys::set_hkcu_string(
+            let _ = wapi::reg_set_sz(
+                RegRoot::Hkcu,
                 RUN,
                 "WinRustNightLight",
                 &format!("\"{}\" --nightlight", exe.display()),
@@ -346,7 +356,7 @@ pub fn set_night(k: u32) {
                 .spawn();
         }
     } else {
-        sys::set_hkcu_string(RUN, "WinRustNightLight", "");
+        let _ = wapi::reg_delete_value(RegRoot::Hkcu, RUN, "WinRustNightLight");
     }
 }
 
@@ -448,32 +458,51 @@ pub fn programs() -> Vec<App> {
     let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
     let mut out: Vec<App> = vec![];
     for (root, path) in [
-        (HKEY_LOCAL_MACHINE, base),
-        (HKEY_LOCAL_MACHINE, wow),
-        (HKEY_CURRENT_USER, base),
+        (RegRoot::Hklm, base),
+        (RegRoot::Hklm, wow),
+        (RegRoot::Hkcu, base),
     ] {
-        for sub in sys::subkeys(root, path) {
+        for sub in subkeys(sys::root(root), path) {
             let key = format!(r"{path}\{sub}");
-            let Some(name) =
-                sys::string_long(root, &key, "DisplayName").filter(|n| !n.trim().is_empty())
+            let Some(name) = wapi::reg_get_sz(root, &key, "DisplayName")
+                .ok()
+                .flatten()
+                .filter(|n| !n.trim().is_empty())
             else {
                 continue;
             };
-            let Some(cmd) =
-                sys::string_long(root, &key, "UninstallString").filter(|c| !c.trim().is_empty())
+            let Some(cmd) = wapi::reg_get_sz(root, &key, "UninstallString")
+                .ok()
+                .flatten()
+                .filter(|c| !c.trim().is_empty())
             else {
                 continue;
             };
-            if sys::dword(root, &key, "SystemComponent") == Some(1)
-                || sys::string_long(root, &key, "ParentKeyName").is_some()
+            if wapi::reg_get_dword(root, &key, "SystemComponent")
+                .ok()
+                .flatten()
+                == Some(1)
+                || wapi::reg_get_sz(root, &key, "ParentKeyName")
+                    .ok()
+                    .flatten()
+                    .is_some()
             {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
                 out.push(App {
-                    date: sys::string(root, &key, "InstallDate").unwrap_or_default(),
-                    kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0),
-                    version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(),
+                    date: wapi::reg_get_sz(root, &key, "InstallDate")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    kb: wapi::reg_get_dword(root, &key, "EstimatedSize")
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0),
+                    version: wapi::reg_get_sz(root, &key, "DisplayVersion")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
                     name,
                     uninstall: cmd,
                 });

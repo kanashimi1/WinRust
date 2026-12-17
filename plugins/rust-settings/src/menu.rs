@@ -3,8 +3,9 @@
 //! Our entries carry the data "WinRust": uninstalling rust-settings removes exactly those (src/install/tools.rs).
 // shortcut: only COM handlers (7-Zip, antivirus, cloud drives...), not the plain "shell\verb" entries; add them if asked.
 
-use crate::sys::{self, wide};
-use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Registry::*};
+use crate::sys::subkeys;
+use windows_sys::Win32::System::Registry::HKEY_CLASSES_ROOT;
+use winrust_common::winapi::{self as wapi, RegRoot};
 
 const BLOCKED: &str = r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 const ROOTS: [&str; 6] = [
@@ -16,6 +17,7 @@ const ROOTS: [&str; 6] = [
     "Drive",
 ];
 
+#[derive(Clone)]
 pub struct Entry {
     pub name: String,
     pub clsid: String,
@@ -31,8 +33,20 @@ fn clsid_of(key: &str, value: Option<&str>) -> Option<String> {
         .map(str::to_ascii_uppercase)
 }
 
-fn blocked(root: HKEY, clsid: &str) -> bool {
-    sys::string(root, BLOCKED, clsid).is_some()
+fn blocked(root: RegRoot, clsid: &str) -> bool {
+    wapi::reg_get_sz(root, BLOCKED, clsid)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// The default value of `HKCR\key` — the merged view (HKCU wins over HKLM), read through common::winapi.
+fn class_default(key: &str) -> Option<String> {
+    let path = format!(r"Software\Classes\{key}");
+    wapi::reg_get_sz(RegRoot::Hkcu, &path, "")
+        .ok()
+        .flatten()
+        .or_else(|| wapi::reg_get_sz(RegRoot::Hklm, &path, "").ok().flatten())
 }
 
 /// Every handler once, by name. The ones blocked for all users (HKLM) are left out: they can't be turned on from here.
@@ -40,23 +54,23 @@ pub fn entries() -> Vec<Entry> {
     let mut out: Vec<Entry> = vec![];
     for r in ROOTS {
         let base = format!(r"{r}\shellex\ContextMenuHandlers");
-        for key in sys::subkeys(HKEY_CLASSES_ROOT, &base) {
-            let value = sys::string(HKEY_CLASSES_ROOT, &format!(r"{base}\{key}"), "");
+        for key in subkeys(HKEY_CLASSES_ROOT, &base) {
+            let value = class_default(&format!(r"{base}\{key}"));
             let Some(clsid) = clsid_of(&key, value.as_deref()) else {
                 continue;
             };
-            if out.iter().any(|e| e.clsid == clsid) || blocked(HKEY_LOCAL_MACHINE, &clsid) {
+            if out.iter().any(|e| e.clsid == clsid) || blocked(RegRoot::Hklm, &clsid) {
                 continue;
             }
             // the key name says more than the class name ("7-Zip" vs "7-Zip Shell Extension"); a bare CLSID needs the class name
             let name = if key.starts_with('{') {
-                sys::string(HKEY_CLASSES_ROOT, &format!(r"CLSID\{clsid}"), "")
+                class_default(&format!(r"CLSID\{clsid}"))
                     .filter(|s| !s.is_empty())
                     .unwrap_or(key)
             } else {
                 key
             };
-            let on = !blocked(HKEY_CURRENT_USER, &clsid);
+            let on = !blocked(RegRoot::Hkcu, &clsid);
             out.push(Entry { name, clsid, on });
         }
     }
@@ -65,25 +79,10 @@ pub fn entries() -> Vec<Entry> {
 }
 
 pub fn set(clsid: &str, on: bool) {
-    unsafe {
-        if on {
-            RegDeleteKeyValueW(
-                HKEY_CURRENT_USER,
-                wide(BLOCKED).as_ptr(),
-                wide(clsid).as_ptr(),
-            );
-        } else {
-            let data = wide("WinRust");
-            let rc = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                wide(BLOCKED).as_ptr(),
-                wide(clsid).as_ptr(),
-                REG_SZ,
-                data.as_ptr() as _,
-                (data.len() * 2) as u32,
-            );
-            debug_assert_eq!(rc, ERROR_SUCCESS);
-        }
+    if on {
+        let _ = wapi::reg_delete_value(RegRoot::Hkcu, BLOCKED, clsid);
+    } else {
+        let _ = wapi::reg_set_sz(RegRoot::Hkcu, BLOCKED, clsid, "WinRust");
     }
 }
 
