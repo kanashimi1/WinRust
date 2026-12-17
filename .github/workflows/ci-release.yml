@@ -33,12 +33,6 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (deny warnings + byte slices)
         run: "cargo clippy --workspace --all-targets -- -D warnings -D clippy::string_slice"
-      - name: "Clippy rust-search (kept outside the workspace: needs panic = unwind)"
-        run: "cargo clippy --all-targets -- -D warnings -D clippy::string_slice"
-        working-directory: plugins/rust-search
-      - name: "rust-search tests (kept outside the workspace)"
-        run: cargo test --lib --bins
-        working-directory: plugins/rust-search
       - name: Unit and bin tests
         run: cargo test --workspace --lib --bins
       - name: winrust-mods (pure, runs anywhere)

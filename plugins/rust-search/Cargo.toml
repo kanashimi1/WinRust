@@ -4,14 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
-# Not a workspace member (the shared release profile is panic = "abort", this one must stay
-# "unwind": its service threads must not take the process down), so the workspace lint values
-# are spelled out here instead of `[lints] workspace = true`.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-string_slice = "deny"
+[lints]
+workspace = true
 
 [[bench]]
 name = "search_latency"
@@ -27,7 +21,3 @@ sha2 = "0.10.8"
 [build-dependencies]
 embed-resource = "3"
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true # panic stays "unwind": the service threads must not take the process down

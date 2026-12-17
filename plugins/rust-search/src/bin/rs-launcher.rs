@@ -3081,7 +3081,10 @@ fn latency_selftest() -> i32 {
     }
     unsafe { PostQuitMessage(0) };
     if samples.len() < 30 {
-        println!("latency selftest: SKIPPED (only {} of 40 shows painted; no interactive desktop?)", samples.len());
+        println!(
+            "latency selftest: SKIPPED (only {} of 40 shows painted; no interactive desktop?)",
+            samples.len()
+        );
         return 0;
     }
     samples.sort_by(|a, b| a.total_cmp(b));

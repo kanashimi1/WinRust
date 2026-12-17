@@ -70,11 +70,12 @@ members = [
     "plugins/purge",
     "plugins/rust-settings",
     "plugins/wintools",
+    "plugins/rust-search",
     "tools/winrust-sign",
 ]
-# Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is
-# shared by every member): rust-search's service threads must not take the process down, chrome-rs catches panics per page.
-exclude = ["plugins/rust-search", "plugins/chrome-rs"]
+# chrome-rs stays separate (own Cargo.lock): it predates the workspace-wide no-string-slice lint and
+# still indexes byte slices heavily in its text/layout code; revisit when that debt is paid.
+exclude = ["plugins/chrome-rs"]
 
 [workspace.dependencies]
 winrust-ui = { path = "crates/winrust-ui" }
@@ -117,7 +118,7 @@ string_slice = "deny"
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 
 [profile.release.package.rs-du]
