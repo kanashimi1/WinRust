@@ -12,6 +12,7 @@ mod net;
 mod perf;
 mod res;
 mod single;
+mod speed;
 mod startup;
 mod store;
 mod suspect;
@@ -299,6 +300,10 @@ fn main() {
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
         run_rect: Cell::new(R::new(0, 0, 0, 0)),
         last_tick: Cell::new(Instant::now()),
+        im: RefCell::new(winrust_ui::imui::ImState::default()),
+        im_fonts: RefCell::new(winrust_ui::render::gdi::DpiFontCache::new()),
+        journal: RefCell::new(boost::open_journal()),
+        speed_actions: RefCell::new(Vec::new()),
     });
     app.apply_theme();
     {
@@ -342,6 +347,7 @@ fn main() {
                     None
                 }
                 WM_MOUSEMOVE => {
+                    a.im_message(WM_MOUSEMOVE, 0, l);
                     let (x, y) = xy(l);
                     a.on_mouse_move(hwnd, x, y);
                     None
@@ -351,11 +357,13 @@ fn main() {
                     None
                 }
                 WM_LBUTTONDOWN => {
+                    a.im_message(WM_LBUTTONDOWN, 0, l);
                     let (x, y) = xy(l);
                     a.on_lbutton_down(hwnd, x, y);
                     Some(0)
                 }
                 WM_LBUTTONUP => {
+                    a.im_message(WM_LBUTTONUP, 0, l);
                     a.on_lbutton_up();
                     None
                 }
@@ -369,6 +377,7 @@ fn main() {
                     Some(0)
                 }
                 WM_KEYDOWN => {
+                    a.im_message(WM_KEYDOWN, w, 0);
                     a.on_key(hwnd, w as u32);
                     None
                 }

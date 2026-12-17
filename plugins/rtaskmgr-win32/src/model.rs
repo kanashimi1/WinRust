@@ -692,28 +692,6 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
                 }
             })
             .collect(),
-        Page::Boost => crate::boost::ALL
-            .iter()
-            .map(|&id| {
-                use crate::boost::State;
-                let st = crate::boost::state(id, d.is_admin);
-                let text = match &st {
-                    State::On => t!("Включено", "On", ja: "オン", pt: "Ligado", zh: "开", es: "Activado", de: "Ein", fr: "Activé", tr: "Açık", tw: "開啟").to_string(),
-                    State::Off => t!("Выключено", "Off", ja: "オフ", pt: "Desligado", zh: "关", es: "Desactivado", de: "Aus", fr: "Désactivé", tr: "Kapalı", tw: "關閉").to_string(),
-                    State::Busy => t!("Выполняется…", "Running…", ja: "実行中…", pt: "Executando…", zh: "正在运行…", es: "En ejecución…", de: "Wird ausgeführt …", fr: "En cours d’exécution…", tr: "Çalışıyor…", tw: "執行中…").to_string(),
-                    State::Info(s) => s.clone(),
-                    State::Unavailable(s) => tf!("Недоступно: {s}", "Unavailable: {s}", ja: "利用できません: {s}", pt: "Indisponível: {s}", zh: "不可用：{s}", es: "No disponible: {s}", de: "Nicht verfügbar: {s}", fr: "Indisponible : {s}", tr: "Kullanılamıyor: {s}", tw: "無法使用：{s}"),
-                };
-                Row {
-                    key: id.key().into(),
-                    cells: vec![id.title().into(), text, id.desc().into()],
-                    sortv: vec![f64::NAN; 3],
-                    heat: vec![None; 3],
-                    tip: id.desc().into(),
-                    ..Default::default()
-                }
-            })
-            .collect(),
         Page::History => d
             .hist
             .iter()
@@ -745,7 +723,7 @@ pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
             .collect(),
         _ => vec![],
     };
-    if !matches!(c.page, Page::Processes | Page::Users | Page::Boost) {
+    if !matches!(c.page, Page::Processes | Page::Users) {
         let (ci, desc) = c.sort;
         rows.sort_by(|a, b| {
             let o = cmp_cells(a, b, ci);
