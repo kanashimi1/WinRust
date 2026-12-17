@@ -5,9 +5,15 @@ fn main() {
     println!("cargo:rerun-if-changed=app.ico");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=payload.txt");
-    embed_resource::compile("app.rc", embed_resource::NONE)
-        .manifest_required()
-        .unwrap();
+    // Only the two real installers get the admin manifest and the icon; lib and test
+    // harnesses must stay plain console exes (an admin/GUI harness can not even start).
+    embed_resource::compile_for(
+        "app.rc",
+        ["plugin-launcher", "winrust"],
+        embed_resource::NONE,
+    )
+    .manifest_required()
+    .unwrap();
 
     // payload.txt -> `const PAYLOAD: [(&str, &[u8]); N]` with every listed exe from payload\ embedded.
     let root = env::var("CARGO_MANIFEST_DIR").unwrap();

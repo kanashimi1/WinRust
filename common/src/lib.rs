@@ -14,6 +14,7 @@ use std::{
 pub mod audio;
 pub mod cloak;
 pub mod desktop;
+pub mod dispatch;
 pub mod eco;
 pub mod fg;
 pub mod files;

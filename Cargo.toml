@@ -9,6 +9,11 @@ name = "plugin-launcher"
 path = "src/main.rs"
 test = false # the embedded manifest demands admin: a test exe could not start from a normal shell
 
+[[bin]]
+name = "winrust"
+path = "src/bin/winrust.rs"
+test = false # same embedded manifest as plugin-launcher
+
 [[test]]
 name = "install-selection"
 path = "src/selection.rs"
@@ -50,6 +55,32 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graph
 
 [build-dependencies]
 embed-resource = "3"
+
+# Multi-call winrust.exe links every plugin library and dispatches on the file stem.
+[dependencies.topbar]
+path = "plugins/topbar"
+[dependencies.rtaskmgr-win32]
+path = "plugins/rtaskmgr-win32"
+[dependencies.rs-du]
+path = "plugins/rs-du"
+[dependencies.rust-explorer]
+path = "plugins/rust-explorer"
+[dependencies.rs-shell]
+path = "plugins/rs-shell"
+[dependencies.wiztree]
+path = "plugins/wiztree"
+[dependencies.photoview]
+path = "plugins/photoview"
+[dependencies.debloat]
+path = "plugins/debloat"
+[dependencies.purge]
+path = "plugins/purge"
+[dependencies.rust-settings]
+path = "plugins/rust-settings"
+[dependencies.wintools]
+path = "plugins/wintools"
+[dependencies.rs]
+path = "plugins/rust-search"
 
 # One workspace: one Cargo.lock, one target\ (every exe lands in target\release), shared dependencies are built once.
 [workspace]
@@ -106,7 +137,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_GdiPlus",
-] }
+    "Win32_System_Console"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

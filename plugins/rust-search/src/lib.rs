@@ -760,3 +760,11 @@ mod tests {
         );
     }
 }
+
+/// Shared drive-discovery and pipe-client helpers (`rs` service and `rs-launcher`).
+pub mod common;
+
+/// The `rs` NTFT index service; `winrust.exe rs` runs it via [`run`].
+pub mod service;
+
+pub use service::run;

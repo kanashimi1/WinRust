@@ -603,13 +603,25 @@ dependencies = [
 name = "plugin-launcher"
 version = "0.8.3"
 dependencies = [
+ "debloat",
  "ed25519-dalek",
  "embed-resource",
+ "photoview",
+ "purge",
+ "rs",
+ "rs-du",
+ "rs-shell",
+ "rtaskmgr-win32",
+ "rust-explorer",
+ "rust-settings",
  "sha2",
+ "topbar",
  "windows-sys 0.61.2",
  "winrust-common",
  "winrust-i18n",
  "winrust-ui",
+ "wintools",
+ "wiztree",
 ]
 
 [[package]]
